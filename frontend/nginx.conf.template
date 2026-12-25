@@ -10,10 +10,19 @@
 # nginx looks the name up ONCE, when it starts. If the backend is not up yet nginx fails with
 # "host not found"; Compose handles that with depends_on and restart: unless-stopped.
 # Decisions: context/final_docker_descision.md (section 5).
+
+# B6: the run stream's credential rides in the query string (?ticket=, or ?token= from a
+# script), and the stock "combined" format logs $request, which includes it. $uri is the
+# path without the query, so nothing secret reaches the access log. The error log is
+# raised for that one route below.
+log_format agentic '$remote_addr [$time_local] "$request_method $uri" $status $body_bytes_sent '
+                   'rt=$request_time';
+
 server {
     listen 80;
     root /usr/share/nginx/html;
     index index.html;
+    access_log /var/log/nginx/access.log agentic;
 
     location /api/ {
         proxy_pass ${BACKEND_URL};
@@ -22,6 +31,13 @@ server {
         # equal to the backend's own name. Both are harmless for plain http.
         proxy_ssl_server_name on;
         proxy_set_header Host $proxy_host;
+
+        # The backend's login throttle needs the real client address, not this
+        # container's. $remote_addr (not $proxy_add_x_forwarded_for) so a client
+        # cannot prepend an address of its own. The backend must trust only this
+        # hop (FORWARDED_ALLOW_IPS in the server's .env).
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
 
         # server-sent events: stream immediately, never buffer, never time out early
         proxy_buffering off;
@@ -33,9 +49,31 @@ server {
         # CV uploads are capped at 5 MB by the API. nginx's default is 1 MB, which
         # would reject a 1–5 MB PDF with its own HTML page instead of the API's JSON.
         client_max_body_size 6m;
+
+        # The run stream: a failed or dropped upstream is logged at "error" level with the
+        # whole request line, query string included, so only worse than that is logged
+        # here. The settings above are inherited; proxy_pass is not, so it is repeated.
+        location ~ ^/api/runs/[^/]+/events$ {
+            error_log /var/log/nginx/error.log crit;
+            proxy_pass ${BACKEND_URL};
+        }
+    }
+
+    # Vite's built files. Their names change with their content, so they are cached for
+    # good and compressed. A missing one is a 404, never index.html sent as JavaScript
+    # (a blank page for a browser holding the previous build's index.html).
+    location /assets/ {
+        try_files $uri =404;
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        gzip on;
+        gzip_vary on;
+        gzip_min_length 1024;
+        gzip_types application/javascript text/javascript text/css image/svg+xml application/json;
     }
 
     location / {
         try_files $uri /index.html;
+        # index.html names the built files, so it is re-checked on every visit.
+        add_header Cache-Control "no-cache";
     }
 }

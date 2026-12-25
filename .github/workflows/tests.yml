@@ -47,8 +47,9 @@ jobs:
           cache-from: type=gha,scope=backend
           cache-to: type=gha,scope=backend,mode=max
 
+  # Does not wait for pytest: the bundle shares nothing with the Python tests, so a red test
+  # must not hide a broken build. Deploy still needs the whole workflow green (deploy.yaml).
   build-frontend:
-    needs: pytest
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -61,5 +62,13 @@ jobs:
           file: frontend/Dockerfile
           platforms: linux/amd64
           push: false
+          load: true
+          tags: agentic-frontend:ci
           cache-from: type=gha,scope=frontend
           cache-to: type=gha,scope=frontend,mode=max
+
+      # nginx.conf.template is only filled in when a container starts, so the build never reads
+      # it. The image's entrypoint fills it in for any command starting with "nginx", then -t
+      # checks the result. An IP address, because -t looks a host name up.
+      - name: Check the nginx config
+        run: docker run --rm -e BACKEND_URL=http://127.0.0.1:8000 agentic-frontend:ci nginx -t

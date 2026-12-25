@@ -33,7 +33,7 @@ python-dotenv                   # config.py is the only reader of .env
 PyYAML                          # versioned prompts
 
 # ---- Knowledge base: vector store, embeddings, matching ----------------------
-chromadb
+chromadb==1.5.9                 # pinned: the index erase edits Chroma's own tables
 sentence-transformers           # bge embedder + reranker (pulls in PyTorch)
 numpy
 rapidfuzz                       # keyword channel, ATS coverage, do-not-claim matching

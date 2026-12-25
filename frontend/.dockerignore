@@ -4,3 +4,5 @@ dist
 # when only a document changes.
 *.md
 docker-compose.yml
+# Tests run from the mounted folder (tests/run.sh), never from the image.
+tests
