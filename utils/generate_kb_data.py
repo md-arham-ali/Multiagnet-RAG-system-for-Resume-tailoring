@@ -30,13 +30,14 @@ Runner:  python scripts/generate_kb_data.py [--n 50] [--seed 42]
 
 from __future__ import annotations
 
-import json
 import random
 from datetime import datetime, timedelta
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-KB = ROOT / "knowledge_base"
+import config
+from backend import jsonstore
+
+KB = config.KB_DIR
 
 # --------------------------------------------------------------------------- #
 # Value pools
@@ -1307,8 +1308,7 @@ def gen_agent_examples(agent, n):
 # Write
 # --------------------------------------------------------------------------- #
 def write_json(path: Path, obj) -> int:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
+    jsonstore.write_json(path, obj)      # atomic, same bytes as before (#47)
     return len(obj) if isinstance(obj, list) else 1
 
 

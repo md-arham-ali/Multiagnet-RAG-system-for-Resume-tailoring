@@ -10,7 +10,9 @@ Three collections:
 
 User-entered records (`profile/manual_entries.json`: gap-interview answers and
 Build-Profile entries) are indexed into "profile" too, after the fixtures, so a
-rebuild re-embeds them instead of dropping them (#65.1).
+rebuild re-embeds them instead of dropping them (#65.1). The file is compared with
+the index again once the new one is live, so an entry deleted or edited while the
+build ran is not brought back (#145, K1).
 
 The do-not-claim list is intentionally NOT here: it is a hard constraint loaded
 whole and checked exhaustively, never embedded.
@@ -47,7 +49,13 @@ def _sub(r: dict, key: str) -> dict:
 def _join(values, n: int = 8) -> str:
     if isinstance(values, str):  # a bare string where a list belongs: one item, not characters
         values = [values]
-    return ", ".join(str(v) for v in (values or [])[:n])
+    return ", ".join(str(v) for v in [v for v in values or [] if v is not None][:n])
+
+
+def _no_nulls(r: dict) -> dict:
+    """The record without its null fields, and those of its nested objects. A null
+    passes `r.get(key, "")` and the word "None" was embedded (#153)."""
+    return {k: _no_nulls(v) if isinstance(v, dict) else v for k, v in r.items() if v is not None}
 
 
 # --- text builders: turn a record into the string we embed -------------------
@@ -69,6 +77,16 @@ def _education_text(r: dict) -> str:
     return (f"{r.get('degree', '')} in {r.get('major', '')}, {r.get('institution', '')}. "
             f"Coursework: {_join(r.get('coursework'))}. "
             f"Skills: {_join(r.get('skills_gained'))}.")
+
+
+def education_school(document: str, metadata: dict) -> str:
+    # The school, read back out of _education_text (metadata has only degree and major).
+    # out: "" when the text has another shape, as a Build-Profile entry's does
+    lead = f"{metadata.get('degree', '')} in {metadata.get('major', '')}, "
+    if not document.startswith(lead):
+        return ""
+    school, found, _ = document[len(lead):].partition(". Coursework:")
+    return school if found else ""
 
 
 def _skill_text(r: dict) -> str:
@@ -165,8 +183,10 @@ def _build_profile_text(entry: dict) -> str:
     # text because Chroma metadata is scalars only.
     parts = []
     for key, value in (entry.get("record") or {}).items():
+        if value is None:                       # an empty field, not the word "None" (#153)
+            continue
         if isinstance(value, (list, tuple)):
-            value = ", ".join(str(v) for v in value)
+            value = ", ".join(str(v) for v in value if v is not None)
         value = str(value).strip()
         if value:
             parts.append(f"{key.replace('_', ' ')}: {value}")
@@ -240,6 +260,85 @@ def _manual_rows(entries: list) -> dict[str, tuple[list, list, list]]:
     return rows
 
 
+SYNC_PASSES = 5
+
+
+def _live_manual(store: VectorStore) -> dict[str, str]:
+    """{index id: text} of the user-written records in the live profile collection.
+    Same marks as learning/profile_store.py:is_user_written."""
+    if not store.exists("profile"):
+        return {}
+    res = store._collection("profile").get(include=["documents", "metadatas"])
+    return {
+        id_: doc or ""
+        for id_, doc, meta in zip(res["ids"], res["documents"], res["metadatas"])
+        if (meta or {}).get("source") == "build_profile" or (meta or {}).get("type") == GAP_TYPE
+    }
+
+
+def _sync_manual(store: VectorStore, kb_dir: Path) -> dict[str, int]:
+    """Make the live index's user-written records match manual_entries.json.
+
+    A build reads the file, embeds for minutes, then goes live. An entry deleted
+    meanwhile would be searchable again with no row on file, so nobody could
+    delete it, and an edited one would go back to its old text (#145, K1). The
+    backend is another process, so no lock covers this; what makes it safe is order:
+      - the index is read before the file. Both live writers write the file first,
+        so a record in the index with no row on file really was deleted;
+      - deletes come before embeds, and go by entry id alone, so neither a slow
+        embed nor one malformed entry can keep a deleted record searchable;
+      - it repeats until a pass finds nothing to change, since an entry can also
+        change while a pass is embedding it.
+    Returns {"gap_answer": n, "build_profile": n} as they now stand.
+    """
+    path = kb_dir / MANUAL_FILE
+    for _ in range(SYNC_PASSES):
+        live = _live_manual(store)
+        if live and not path.exists():
+            # The index may now hold the only copy of what users wrote.
+            raise FileNotFoundError(f"{MANUAL_FILE} is missing but the index holds {len(live)} user records")
+        entries = _load(path)
+        if entries and not isinstance(entries, list):
+            raise ValueError(f"{MANUAL_FILE}: expected a list of entries, found {type(entries).__name__}")
+        on_file = {str(e["id"]) for e in entries or [] if isinstance(e, dict) and "id" in e}
+        deleted = [id_ for id_ in live if id_.split(":", 1)[-1] not in on_file]
+        store.delete("profile", deleted)
+
+        rows = _manual_rows(entries)
+        want = {id_: (text, meta) for batch in rows.values() for id_, text, meta in zip(*batch)}
+        # On file, but no longer something that gets indexed (its text was emptied).
+        unwanted = [id_ for id_ in live if id_ not in want and id_ not in deleted]
+        store.delete("profile", unwanted)
+        stale = [id_ for id_, (text, _) in want.items() if live.get(id_) != text]
+        if stale:
+            store.add("profile", stale, [want[i][0] for i in stale], [want[i][1] for i in stale])
+        if not (deleted or unwanted or stale):
+            return {key: len(ids) for key, (ids, _, _) in rows.items()}
+        log.info("%s changed during the build: %d removed, %d embedded again",
+                 MANUAL_FILE, len(deleted) + len(unwanted), len(stale))
+    raise RuntimeError(f"{MANUAL_FILE} was still changing after {SYNC_PASSES} passes")
+
+
+def _finish(store: VectorStore, kb_dir: Path, counts: dict[str, int]) -> dict[str, int]:
+    """The steps after the records are live. Returns the final counts."""
+    try:
+        manual = _sync_manual(store, kb_dir)
+    except Exception as exc:
+        raise RuntimeError(
+            f"the new index is live, but it could not be matched to {MANUAL_FILE} "
+            f"({type(exc).__name__}: {exc}). An entry deleted during the build may be "
+            f"searchable again: fix the cause and run the build once more."
+        ) from exc
+    counts = {k: n for k, n in counts.items() if k not in ("gap_answer", "build_profile")}
+    try:
+        # The replaced collections held everyone's text; dropping them leaves it in the file.
+        store.erase_deleted()
+    except Exception:
+        log.exception("the index is built, but old text is still in its file; "
+                      "run VectorStore.erase_deleted or build again")
+    return {**counts, **manual}
+
+
 def build(store: VectorStore, kb_dir: Path | None = None, reset: bool = True) -> dict[str, int]:
     """Embed and index every fixture, then the user's manual entries.
 
@@ -257,7 +356,7 @@ def build(store: VectorStore, kb_dir: Path | None = None, reset: bool = True) ->
         if not records:
             continue
         ids, texts, metas = [], [], []
-        for r in records:
+        for r in map(_no_nulls, records):
             if id_field not in r:
                 raise KeyError(
                     f"{rel}: record missing its id field '{id_field}': {str(r)[:80]}"
@@ -291,7 +390,7 @@ def build(store: VectorStore, kb_dir: Path | None = None, reset: bool = True) ->
         for rtype, collection, ids, texts, metas in batches:
             store.add(collection, ids, texts, metas)
             counts[rtype] = len(ids)
-        return counts
+        return _finish(store, kb_dir, counts)
 
     staged = {name: name + STAGING_SUFFIX for name in COLLECTIONS}
     try:
@@ -304,11 +403,11 @@ def build(store: VectorStore, kb_dir: Path | None = None, reset: bool = True) ->
             counts[rtype] = len(ids)
         # A collection with no records is removed, as the old reset did.
         store.swap({name: staged[name] if name in used else None for name in COLLECTIONS})
-    except Exception:
+    except BaseException:       # Ctrl-C too: staging holds the users' own text
         for target in staged.values():
             try:
                 store.drop_collection(target)
             except Exception:
                 log.exception("could not drop staging collection %r", target)
         raise
-    return counts
+    return _finish(store, kb_dir, counts)

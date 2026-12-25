@@ -3,7 +3,8 @@ State helpers + the snapshot logger (Instructions.md #18).
 
 update_state / get_field are conveniences. log_state_snapshot dumps the state to
 logs/<run_id>/ at every gate - that file trail is the audit log. Every field is
-there; the CV tree goes through scrub_cv_tree first (bug#72 item 4).
+there; the CV tree and its line links go through scrub_cv_artifact first
+(bug#72 item 4, bug#149).
 Pure plumbing, no agent logic here.
 """
 
@@ -11,13 +12,16 @@ from __future__ import annotations
 
 import itertools
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import config
-from state.state import GraphState
+from state.state import CVTree, GraphState
+
+log = logging.getLogger(__name__)
 
 # Tie-breaker for snapshots written inside the same microsecond. itertools.count
 # is advanced under the GIL, so concurrent gates get distinct numbers without a lock.
@@ -26,6 +30,11 @@ _snapshot_seq = itertools.count()
 # Everything a run id may NOT put in a folder name. A dot is allowed (ids may carry
 # one) but "." and ".." are rejected whole, below.
 _UNSAFE_IN_DIRNAME = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+# A section title with letters only. The same titles as utils/cv_handling/cv_edit.py:_CONTACT_TITLE; keep them equal.
+_CONTACT_SECTION = re.compile(
+    r"contacts?(me|us|info|information|details)?|personal(info|information|details|data)|getintouch|address")
 
 
 def _safe_dirname(run_id: str) -> str:
@@ -48,8 +57,13 @@ def scrub_cv_tree(tree: dict) -> dict:
 
     `frontend/design.md` "Privacy": the CV text never goes into SSE events, run
     logs or URLs. Out go the header section outright (name, email, phone -
-    `SectionType` "header") and `raw_text` at every depth; the structure, the
-    node ids and the repaired `text` stay, so the audit trail still reads.
+    `SectionType` "header"), a "Contact" section further down, and `raw_text` at every depth; the structure, the
+    node ids and the repaired `text` stay, so the audit trail still reads. Contact
+    details the parser filed under a real section are masked in that text: a
+    page-2 "name | email | phone" line under Projects (bug#149).
+
+    A cv_link artifact repeats the same lines in `line_links`: use
+    `scrub_cv_artifact` for it, not this alone.
 
     The canonical copy of the rule lives here because both writers need it and
     `state/` is the one package both can import: `backend/runs/worker.py` has
@@ -57,15 +71,86 @@ def scrub_cv_tree(tree: dict) -> dict:
     while the gate snapshot did not scrub at all (bug#72 item 4). One rule in
     two implementations is what let them drift in the first place.
     """
-    def scrub(node: dict) -> dict:
-        return {**node, "raw_text": "", "children": [scrub(c) for c in node.get("children", [])]}
+    return _scrub_tree(tree, _contact_rule(tree))
+
+
+def scrub_cv_artifact(data: dict) -> dict:
+    """A dumped state or cv_link artifact with `cv_tree` and `line_links` scrubbed.
+
+    Together, because `line_links[].text` is a copy of the tree's text: masking
+    only the tree left the same phone number a few lines further down. The links
+    are masked by node id, with the tree's own rule.
+    """
+    tree, links = data.get("cv_tree"), data.get("line_links")
+    out = dict(data)
+    rule = _contact_rule(tree) if isinstance(tree, dict) else None
+    if rule:
+        out["cv_tree"] = _scrub_tree(tree, rule)
+    if links:
+        from utils.cv_handling.cv_edit import mask_contact
+
+        text_of = rule or (lambda node_id, text: mask_contact(text))       # links without their tree
+        out["line_links"] = [{**l, "text": text_of(l.get("node_id"), l.get("text") or "")} for l in links]
+    return out
+
+
+def _contact_rule(tree: dict) -> Callable[[str | None, str], str]:
+    """(node id or None, text) -> the text that may be logged, for one CV.
+
+    Reads the whole tree, so it is made before anything is removed: the header
+    gives the candidate's name, `raw_text` the PDF's own lines. If the tree
+    cannot be read, every text is withheld: a log without a line costs little,
+    and a logged phone number cannot be taken back.
+    """
+    # Here, not at the top: utils/ imports state/, and only this rule goes the other way.
+    from utils.cv_handling.cv_edit import _mask, _tree_name, contact_free_text, mask_contact
+
+    if not tree.get("root"):
+        return lambda node_id, text: mask_contact(text)
+
+    try:
+        model = CVTree.model_validate(tree)
+        safe, name = contact_free_text(model), _tree_name(model)
+    except Exception as exc:
+        log.warning("a CV tree could not be checked for contact details (%s): its text is not logged",
+                    type(exc).__name__)
+        return lambda node_id, text: "[hidden]" if text else ""
+    return lambda node_id, text: (safe[node_id] or "[contact]") if node_id in safe else _mask(text, name)
+
+
+def _scrub_tree(tree: dict, text_of: Callable[[str | None, str], str]) -> dict:
+    def scrub(node: dict, label: str = "") -> dict:
+        # in : label = the parent's scrubbed title
+        text = text_of(node.get("node_id"), node.get("text") or "")
+        changed = text != (node.get("text") or "")
+
+        def part(value: str) -> str:
+            # An entry's title and attrs are pieces of its line: once the line is masked,
+            # only a piece that still stands in the masked text may stay.
+            if changed and _letters_digits(value) not in _letters_digits(text):
+                return ""
+            return text_of(None, value)
+
+        title = part(node.get("title") or "")
+        attrs = {k: v if k == "fragment" else part(v) for k, v in (node.get("attrs") or {}).items()}
+        if attrs.get("fragment") == "1" and "group" in attrs:
+            attrs["group"] = label               # one skill repeats its group's title, not a piece of its own text
+        return {**node, "text": text, "title": title, "attrs": attrs, "raw_text": "",
+                "children": [scrub(c, title) for c in node.get("children", [])]}
 
     root = tree.get("root")
     if not root:
         return tree
+    titles = {c.get("node_id"): c.get("title") or "" for c in root.get("children", [])}
     root = scrub(root)
-    root["children"] = [c for c in root["children"] if c.get("section_type") != "header"]
+    root["children"] = [
+        c for c in root["children"] if c.get("section_type") != "header"
+        and not _CONTACT_SECTION.fullmatch(re.sub(r"[^a-z]", "", titles[c.get("node_id")].lower()))]
     return {**tree, "root": root}
+
+
+def _letters_digits(text: str) -> str:
+    return re.sub(r"[\W_]", "", text.lower())
 
 
 def update_state(state: GraphState, **changes: Any) -> GraphState:
@@ -127,13 +212,12 @@ def log_state_snapshot(
     # email, phone and the raw PDF text on disk once per gate, in a folder with
     # none of the CV store's ownership or deletion rules - while the same tree
     # was being scrubbed on its way to the run log. Same rule, both paths now.
-    # Note what this does NOT do: `document.content` is the generated CV and
-    # `line_links[].text` are its lines, and both stay, exactly as they do on the
-    # wire. Making a snapshot CV-free is the other half of bug#72.4 and is the
+    # Note what this does NOT do: `document.content` is the generated CV, header
+    # included, and it stays, exactly as it does on the wire. `line_links[].text`
+    # stays too, with contact details masked (bug#149). Making a snapshot CV-free is the other half of bug#72.4 and is the
     # owner's call - snapshots would have to become CV storage, owned and deleted
     # with the CV.
-    if isinstance(data.get("cv_tree"), dict):
-        data["cv_tree"] = scrub_cv_tree(data["cv_tree"])
+    data = scrub_cv_artifact(data)
 
     path.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
     return path

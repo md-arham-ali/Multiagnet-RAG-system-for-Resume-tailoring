@@ -61,4 +61,7 @@ def make_checkpointer(db_path: str | Path | None = None) -> SqliteSaver:
     path = Path(db_path) if db_path is not None else config.CHECKPOINT_DB
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), check_same_thread=False)
+    # Overwrite deleted rows with zeros: SQLite otherwise leaves their text, a CV's
+    # included, readable in the file's free space. Set per connection, so set here.
+    conn.execute("PRAGMA secure_delete=ON")
     return SqliteSaver(conn, serde=make_serde())

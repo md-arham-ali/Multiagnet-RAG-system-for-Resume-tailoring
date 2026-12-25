@@ -1,7 +1,7 @@
 """Langfuse tracing for live runs: one trace per run, LLM calls nested inside it.
 
-Off unless both LANGFUSE keys are set (config.LANGFUSE_ENABLED) and the run is
-live. Tracing never fails a run: any setup or export problem is logged once and
+Off unless both LANGFUSE keys are set, LANGFUSE_ENABLED is not 0 (config.py) and
+the run is live. Tracing never fails a run: any setup or export problem is logged once and
 the work carries on untraced.
 """
 
@@ -30,8 +30,9 @@ def _redact(text: str) -> str:
 
 
 def _mask_otel_spans(*, params):
-    """Safety net: contact details never leave the machine, even if one reaches a prompt.
-    The CV tree is already scrubbed upstream (cv_link), so this normally changes nothing."""
+    """Safety net for traces: masks emails and phone numbers, not names or addresses.
+    It covers what is sent to Langfuse, not the model call itself. The CV tree reaches the
+    agents unscrubbed; Document and the Critic leave contact lines out of their own prompts."""
     from langfuse.types import MaskOtelSpansResult, OtelSpanPatch
 
     patches = {}

@@ -20,10 +20,13 @@ from typing import Optional
 import numpy as np
 
 import config
+from backend.jsonstore import write_text
 from utils.cv_handling.cv_extract import parse_cv, print_parse, short, walk
 from utils.cv_handling.cv_ingest import SECTION_TO_KB_TYPE, ingested_pdfs
 from state.state import CVNode, CVTree, LineLink, MatchStatus, NodeKind, SectionType
 from vectordb.embeddings import Embedder
+from vectordb.ingest import education_school
+from vectordb.lookup import account_filter
 from vectordb.models import get_embedder, get_reranker
 from vectordb.reranker import Reranker
 from vectordb.retriever import Retriever
@@ -41,7 +44,7 @@ FETCH = 10
 K_CANDIDATES = 5
 THRESHOLDS: dict[NodeKind, tuple[float, float]] = {
     NodeKind.ENTRY: (0.50, 0.20),
-    NodeKind.ITEM: (0.50, 0.20),
+    NodeKind.ITEM: (0.88, 0.50),        # a course found only as another course's topic reranks 0.67-0.85 (M1)
     NodeKind.BULLET: (0.50, 0.20),
 }
 KEY_EXACT = 0.95
@@ -75,6 +78,12 @@ BULLET_SOURCES: list[tuple[str, str, str, list[tuple[str, ...]]]] = [
      [("description",), ("achievements",)]),
     ("education", "profile/education.json", "education_id", [("achievements",)]),
 ]
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+_DATE = re.compile(                      # "Nov 2024", "Nov 5, 2024", "11/2024", "2024-11", "2024"
+    r"\b(?:(?P<name>jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?"
+    r"|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?(?:\s+\d{1,2}(?:st|nd|rd|th)?)?[\s,/-]*(?P<y1>(?:19|20)\d\d)"
+    r"|(?P<m2>0?[1-9]|1[0-2])/(?P<y2>(?:19|20)\d\d)"
+    r"|(?P<y3>(?:19|20)\d\d)(?:[-/](?P<m3>0[1-9]|1[0-2]))?)\b", re.IGNORECASE)
 DETAIL_FIELDS = {"best_id": "id", "rerank": "rerank", "cosine": "cos", "keyword": "kw", "via": "via",
                  "matched_bullet_id": "bullet_id", "matched_bullet_text": "bullet_text",
                  "bullet_cosine": "bullet_cos", "bullet_keyword": "bullet_kw",
@@ -106,6 +115,16 @@ class VectorTable:
         ids = list(res["ids"])
         vecs = np.asarray(res["embeddings"], dtype=np.float32) if ids else np.zeros((0, 0), np.float32)
         return cls(ids, [d or "" for d in res["documents"]], [m or {} for m in res["metadatas"]], vecs)
+
+    def only(self, allowed) -> "VectorTable":
+        # The table without the records a run may not use.
+        # in : allowed(id, metadata) -> bool, or None for "everything"
+        # out: a smaller VectorTable, or this one if nothing is left out
+        keep = [i for i, id_ in enumerate(self.ids) if allowed is None or allowed(id_, self.metas[i])]
+        if len(keep) == len(self.ids):
+            return self
+        return VectorTable([self.ids[i] for i in keep], [self.docs[i] for i in keep],
+                           [self.metas[i] for i in keep], self.vecs[keep])
 
     def rows(self, kb_type: str) -> np.ndarray:
         # in : kb_type = a record type ("skill", "project", ...)
@@ -153,24 +172,45 @@ def collect_bullets(profile_ids: set[str]) -> tuple[list[str], list[str], list[d
     return ids, texts, metas
 
 
+def _same_model(sandbox_store: VectorStore) -> bool:
+    # Was the bullet collection embedded with the model in use? Ids and texts alone can't show it.
+    # out: False only when its stamp names another model; an unstamped collection passes (#80.2)
+    try:
+        sandbox_store.check_model(BULLET_COLLECTION)
+    except IndexModelMismatch:
+        return False
+    return True
+
+
 def build_bullet_index(sandbox_store: VectorStore, profile_ids: set[str], rebuild: bool) -> VectorTable:
     # Makes sure the bullet collection exists and is current, then loads it.
     # in : sandbox_store = store on the bullet index (config.CV_BULLET_INDEX_DIR), profile_ids = valid parent ids,
     #      rebuild = force a re-embed
     # out: VectorTable of the bullet collection
     ids, texts, metas = collect_bullets(profile_ids)
-    if rebuild or sandbox_store.count(BULLET_COLLECTION) != len(ids):
+    if not ids:                         # nothing to index: an empty collection is never created, so none can be read
+        sandbox_store.reset(BULLET_COLLECTION)
+        return VectorTable([], [], [], np.zeros((0, 0), np.float32))
+    if not rebuild and sandbox_store.count(BULLET_COLLECTION) == len(ids) and _same_model(sandbox_store):
+        table = VectorTable.load(sandbox_store._collection(BULLET_COLLECTION))
+        # The text too, not only the count: an edited bullet keeps its id and the total.
+        rebuild = dict(zip(table.ids, table.docs)) != dict(zip(ids, texts))
+    else:
+        rebuild = True
+    if rebuild:
         sandbox_store.reset(BULLET_COLLECTION)
         print(f"embedding {len(ids)} profile bullets into sandbox '{BULLET_COLLECTION}' (one time)")
         for s in range(0, len(ids), 256):
             sandbox_store.add(BULLET_COLLECTION, ids[s:s + 256], texts[s:s + 256], metas[s:s + 256])
-    table = VectorTable.load(sandbox_store._collection(BULLET_COLLECTION))
+        table = VectorTable.load(sandbox_store._collection(BULLET_COLLECTION))
     print(f"profile bullets in sandbox '{BULLET_COLLECTION}': {len(table.ids)}")
     return table
 
 
 class EmbeddedRetriever(Retriever):
-    # The project's Retriever, but semantic() uses vectors the Matcher already computed.
+    # The project's Retriever, but semantic() uses vectors the Matcher already computed, and both channels
+    # search the in-memory table, not the collection. The table holds only what the run may use, so another
+    # account's record can't take a candidate slot from the user's own (#132, K1).
 
     def __init__(self, store: VectorStore, reranker: Reranker, table: VectorTable) -> None:
         # in : store = where to search, reranker = cross-encoder, table = the same collection in memory
@@ -178,22 +218,35 @@ class EmbeddedRetriever(Retriever):
         self.table = table
         self.vectors: dict[str, np.ndarray] = {}
 
+    def _table_rows(self, where: Optional[dict]) -> np.ndarray:
+        # in : where = None or {"type": <one record type>}, the only filter the Matcher uses
+        # out: the table's row numbers it selects
+        if not where:
+            return np.arange(len(self.table.ids))
+        if set(where) != {"type"} or not isinstance(where["type"], str):
+            raise ValueError(f"EmbeddedRetriever filters on one record type only, got {where!r}")
+        return self.table.rows(where["type"])
+
+    def _all_documents(self, collection: str, where: Optional[dict] = None) -> list[Hit]:
+        # What keyword() scores: the table's records.
+        return [Hit(id=self.table.ids[i], document=self.table.docs[i], metadata=self.table.metas[i],
+                    score=0.0, distance=1.0) for i in self._table_rows(where)]
+
     def semantic(self, collection: str, query: str, k: int = 5, where: Optional[dict] = None) -> list[Hit]:
-        # Nearest records to the query's pre-computed vector (falls back to embedding it).
-        # in : collection = collection name, query = query text, k = how many, where = metadata filter
+        # Nearest records to the query's pre-computed vector (embeds it if there is none).
+        # in : collection = the table's collection, query = query text, k = how many, where = type filter
         # out: list of Hit, best first
+        rows = self._table_rows(where)
+        if k <= 0 or not len(rows):
+            return []
         vec = self.vectors.get(query)
         if vec is None:
-            return super().semantic(collection, query, k=k, where=where)
-        kb_type = (where or {}).get("type")
-        k = min(k, len(self.table.rows(kb_type)) if isinstance(kb_type, str) else len(self.table.ids))
-        if k <= 0:
-            return []
-        res = self.store._collection(collection).query(
-            query_embeddings=[vec.tolist()], n_results=k, where=where or None)
-        return [Hit(id=i, document=d, metadata=m or {}, score=round(1.0 - dist, 4), distance=round(dist, 4))
-                for i, d, m, dist in zip(res["ids"][0], res["documents"][0], res["metadatas"][0],
-                                         res["distances"][0])]
+            vec = np.asarray(self.store.embedder.embed([query])[0], dtype=np.float32)
+        cos = self.table.vecs[rows] @ vec              # both sides are unit length, as in cos_of
+        best = np.argsort(-cos, kind="stable")[:k]
+        return [Hit(id=self.table.ids[rows[i]], document=self.table.docs[rows[i]],
+                    metadata=self.table.metas[rows[i]], score=round(max(0.0, float(cos[i])), 4),
+                    distance=round(1.0 - float(cos[i]), 4)) for i in best]
 
 
 # =============================================================================
@@ -229,7 +282,50 @@ def head(s: str) -> str:
     # Drops parenthesised parts ("Python (Pandas, NumPy)" -> "Python").
     # in : s = any text
     # out: the text without (...)
-    return " ".join(re.sub(r"\([^)]*\)", " ", s).split())
+    while (inner := re.sub(r"\([^()]*\)", " ", s)) != s:      # innermost first: "AWS (EC2 (t3), S3)" -> "AWS"
+        s = inner
+    return " ".join(s.split())
+
+
+def last_date(text: str) -> Optional[tuple[int, Optional[int]]]:
+    # The last date in an achievement line, one with a month before a bare year
+    # ("Nov 2024, top 1% of 2000" -> (2024, 11)).
+    # in : text = a CV line, or a record's date
+    # out: (year, month or None), or None if the text holds no date
+    found = list(_DATE.finditer(text))
+    if not found:
+        return None
+    m = next((x for x in reversed(found) if x["name"] or x["m2"] or x["m3"]), found[-1])
+    if m["name"]:
+        return int(m["y1"]), _MONTHS.index(m["name"][:3].lower()) + 1
+    if m["y2"]:
+        return int(m["y2"]), int(m["m2"])
+    return int(m["y3"]), int(m["m3"]) if m["m3"] else None
+
+
+def same_date(a: Optional[tuple], b: Optional[tuple]) -> bool:
+    # in : two results of last_date
+    # out: True if both are known and agree; a month is compared only when both have one
+    return bool(a and b and a[0] == b[0] and (a[1] is None or b[1] is None or a[1] == b[1]))
+
+
+def achievement_dates() -> dict[str, tuple]:
+    # The seed achievements' dates, from the KB file: the index holds them in neither text nor metadata.
+    # out: {profile record id: (year, month or None)}; empty if there is no readable file: a
+    #      tie-breaker must not stop the run
+    path = config.KB_DIR / "profile/achievements.json"
+    if not path.exists():
+        return {}
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"  ! achievements.json could not be read, dates not used: {type(e).__name__}")
+        return {}
+    if not isinstance(rows, list):
+        return {}
+    dates = {f"achievement:{r.get('achievement_id')}": last_date(str(r.get("date") or ""))
+             for r in rows if isinstance(r, dict)}
+    return {rid: d for rid, d in dates.items() if d}
 
 
 def keyword_score(query: str, doc: str) -> float:
@@ -239,6 +335,23 @@ def keyword_score(query: str, doc: str) -> float:
     from rapidfuzz import fuzz
 
     return round(fuzz.token_set_ratio(query, doc) / 100.0, 4)
+
+
+def same_education(node: CVNode, document: str, metadata: dict) -> bool:
+    # Is this CV entry that education record? The CV writes "BS in Applied Mathematics" on one line, the
+    # record keeps degree and major apart, so neither alone ever equals the CV's text (#83).
+    # in : node = CV education entry, document/metadata = the record's text and fields
+    # out: True only if degree, major and school all agree; the degree letter for letter ("BS" is not "MS")
+    from rapidfuzz import fuzz
+
+    line = norm(head(node.attrs.get("degree", "")).replace(".", ""))
+    degree = norm(str(metadata.get("degree", "")).replace(".", ""))
+    if not degree or not line.startswith(degree + " "):
+        return False
+    major = re.sub(r"^(in|of) ", "", line[len(degree) + 1:])
+    names = [(major, norm(str(metadata.get("major", "")).replace(".", ""))),
+             (norm(node.attrs.get("institution", "")), norm(education_school(document, metadata)))]
+    return all(a and b and fuzz.ratio(a, b) >= KEY_EXACT * 100 for a, b in names)
 
 
 def key_match(node: CVNode, kb_type: str, document: str, metadata: dict) -> tuple[Optional[float], bool]:
@@ -261,6 +374,8 @@ def key_match(node: CVNode, kb_type: str, document: str, metadata: dict) -> tupl
             exacts.append(fuzz.ratio(a, b) >= KEY_EXACT * 100)
     if not scores:
         return None, False
+    if kb_type == "education":
+        return round(max(scores), 4), same_education(node, document, metadata)
     if kb_type in KEY_MEAN:
         return round(sum(scores) / len(scores), 4), len(exacts) == len(pairs) and all(exacts)
     return round(max(scores), 4), any(exacts)
@@ -334,6 +449,7 @@ class Matcher:
         self.details: dict[str, dict] = {}
         self.skipped: list[str] = []
         self.out_of_scope: Counter = Counter()
+        self._dates: Optional[dict[str, tuple]] = None       # achievement dates, read at the first tie
 
     @staticmethod
     def query_for(node: CVNode, kb_type: str) -> str:
@@ -342,6 +458,9 @@ class Matcher:
         # out: query text (entry header parts, prefixed item, or bullet text)
         if node.kind == NodeKind.ENTRY:
             return " ".join(node.attrs[k] for k in ENTRY_QUERY_KEYS if node.attrs.get(k)) or node.text
+        if kb_type == "skill" and node.kind == NodeKind.ITEM:
+            # The name alone: "Python (Pandas, NumPy)" reranked 0.134 against the Python record (M4).
+            return ITEM_QUERY_PREFIX[kb_type] + (head(node.text) or node.text)
         if node.kind == NodeKind.ITEM:
             return ITEM_QUERY_PREFIX.get(kb_type, "") + node.text
         return node.text
@@ -444,6 +563,27 @@ class Matcher:
         details["exact_key"] = bool(details["exact_key"])
         self.details[node.node_id] = details
 
+    def by_date(self, node: CVNode, chosen: Cand, cands: list[Cand]) -> Cand:
+        # Settles a tie between achievements by the CV line's date, not by which id sorts first (M3).
+        # in : node = CV achievement line, chosen = pick()'s candidate, cands = all, best rerank first
+        # out: the tied candidate with the line's date, or `chosen` if no date decides it
+        # A tie is a close rerank and the same title ("Achievement: <title> (<category>). ...") or as good a name score.
+        title = chosen.document.partition(" (")[0]
+        tied = [c for c in cands if round(chosen.rerank - c.rerank, 4) <= TIE_MARGIN
+                and ((c.key or 0) >= (chosen.key or 0) or c.document.partition(" (")[0] == title)]
+        date = last_date(node.text)
+        if len(tied) < 2 or date is None:
+            return chosen
+        if self._dates is None:
+            self._dates = achievement_dates()
+
+        def agrees(c: Cand) -> bool:
+            # A Build-Profile entry has its date in its own text.
+            own = last_date(c.document) if c.metadata.get("source") == "build_profile" else self._dates.get(c.id)
+            return same_date(date, own)
+
+        return chosen if agrees(chosen) else next((c for c in tied if agrees(c)), chosen)
+
     def match(self, node: CVNode, kb_type: str, query: str, entry_pick: Optional[Cand]) -> Optional[Cand]:
         # Matches one node (entry, item or bullet) against its section's records.
         # in : node, kb_type, query = its search text, entry_pick = its entry's record (bullets)
@@ -460,8 +600,13 @@ class Matcher:
             return None
         cands = sorted(pool.values(), key=lambda c: (-c.rerank, c.id))
         chosen, how = pick(cands, entry_pick, bullet)
+        top = chosen                    # graded below: settling a tie by date must not lower the status
+        if kb_type == "achievement" and not bullet:
+            dated = self.by_date(node, chosen, cands)
+            if dated is not chosen:
+                chosen, how = dated, "tie settled by the date"
         via = f" (via {chosen.via})" if bullet else ""
-        status = status_for(node.kind, chosen)
+        status = status_for(node.kind, top)
         self.emit(node, query, chosen, cands, status, f"{how}{via}, {len(cands)} '{kb_type}' candidates reranked")
         return chosen if status != MatchStatus.UNMATCHED else None
 
@@ -604,7 +749,7 @@ def write_outputs(tree: CVTree, m: "Matcher", out_dir: Path = config.CV_MATCH_DI
     files = {out_dir / f"{stem}.tree.json": tree.model_dump_json(indent=2),
              out_dir / f"{stem}.links.json": json.dumps(payload, indent=2, ensure_ascii=False)}
     for path, text in files.items():
-        path.write_text(text, encoding="utf-8")
+        write_text(path, text)          # whole file or the old one, never half
     return list(files)
 
 
@@ -665,7 +810,8 @@ def load_matcher_parts(rebuild_bullets: bool = False, index_dir: Path = config.C
     print(f"\nprofile records in '{PROFILE_COLLECTION}': {len(profile.ids)} "
           f"({profile.vecs.shape[1]}-d, read from the DB)")
     sandbox = VectorStore(embedder=embedder, persist_dir=index_dir)
-    bullets = build_bullet_index(sandbox, set(profile.ids), rebuild_bullets)
+    bullets = build_bullet_index(sandbox, set(profile.ids), rebuild_bullets)   # shared: from the full table
+    profile = profile.only(account_filter())
     reranker = get_reranker()           # ditto for the ~1.1GB cross-encoder (#43)
     return (embedder, reranker, profile, bullets,
             EmbeddedRetriever(store, reranker, profile), EmbeddedRetriever(sandbox, reranker, bullets))
@@ -676,14 +822,17 @@ def refresh_matcher_parts(parts: tuple) -> tuple:
     # A process that lives across runs cached the profile table at its first run, so a record added
     # since (Build Profile, a gap answer) could never be linked, and the retrievers' query-vector maps
     # only ever grew. Re-reading a few hundred vectors per run is cheap; the models are the cost.
-    # in : parts = what load_matcher_parts returned
+    # Inside an account's run the profile table holds the seed records and that account's own entries only.
+    # in : parts = what load_matcher_parts returned. Only the two models and each retriever's `.store` are
+    #      read: agents/CV_Link.py:_without_tables passes None for the tables and stubs for the retrievers
     # out: a new parts tuple, same order; raises RuntimeError if the profile index is no longer usable
     embedder, reranker, _, _, profile_retr, bullet_retr = parts
     store, sandbox = profile_retr.store, bullet_retr.store
     profile, problem = _load_profile(store, embedder)
     if profile is None:
         raise RuntimeError(f"cv_link: the profile index is no longer usable. {problem}")
-    bullets = build_bullet_index(sandbox, set(profile.ids), False)
+    bullets = build_bullet_index(sandbox, set(profile.ids), False)             # shared: from the full table
+    profile = profile.only(account_filter())
     return (embedder, reranker, profile, bullets,
             EmbeddedRetriever(store, reranker, profile), EmbeddedRetriever(sandbox, reranker, bullets))
 

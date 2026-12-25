@@ -14,10 +14,13 @@ Runner:  python scripts/setup_kb_prep.py
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-KB = ROOT / "knowledge_base"
+import config
+from backend.jsonstore import update_json
+
+KB = config.KB_DIR
 
 AGENT_FOLDERS = ["jd_analysis", "profile", "matching", "document", "critic", "evaluation"]
 
@@ -40,7 +43,7 @@ def _read(path: Path) -> list:
 
 
 def _merge(path: Path, seeded: list, id_field: str) -> list:
-    """Records already on disk, plus the seeded ones they do not already hold.
+    """Write and return the records already on disk, plus the seeded ones they do not already hold.
 
     Step 7 used to rewrite both files from the synthetic corpus on every run.
     `feedback.jsonl` was protected; `corrections.json` was not, and since
@@ -49,22 +52,28 @@ def _merge(path: Path, seeded: list, id_field: str) -> list:
     same file out) without throwing away anything a run has learned.
 
     A record with no id is keyed on its own content, so an unstamped older
-    record is not duplicated either.
+    record is not duplicated either. Read and write happen under the file's lock, and the
+    write is atomic: corrections.json holds what people typed (#47).
     """
     def key(rec):
         return rec.get(id_field) or json.dumps(rec, sort_keys=True, ensure_ascii=False)
 
-    existing = _read(path)
-    seen = {key(r) for r in existing}
-    return existing + [r for r in seeded if key(r) not in seen]
+    def add_missing(existing):
+        seen = {key(r) for r in existing}
+        merged = existing + [r for r in seeded if key(r) not in seen]
+        return merged, merged
+
+    return update_json(path, add_missing)
 
 
 def step6_do_not_claim_txt() -> int:
     data = json.loads((KB / "do_not_claim" / "do_not_claim.json").read_text(encoding="utf-8"))
     claims = [c["claim"] for c in data.get("forbidden_claims", [])]
-    (KB / "do_not_claim" / "do_not_claim.txt").write_text(
-        "\n".join(claims) + "\n", encoding="utf-8"
-    )
+    # Whole file or the old one: a torn list would silently drop forbidden claims.
+    target = KB / "do_not_claim" / "do_not_claim.txt"
+    tmp = target.with_suffix(".txt.tmp")
+    tmp.write_text("\n".join(claims) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
     return len(claims)
 
 
@@ -89,10 +98,6 @@ def step7_learning_subfolders() -> dict:
         d.mkdir(parents=True, exist_ok=True)
         merged_ex = _merge(d / "exemplars.json", exemplars[folder], "learning_id")
         merged_co = _merge(d / "corrections.json", corrects[folder], "correction_id")
-        (d / "exemplars.json").write_text(
-            json.dumps(merged_ex, indent=2, ensure_ascii=False), encoding="utf-8")
-        (d / "corrections.json").write_text(
-            json.dumps(merged_co, indent=2, ensure_ascii=False), encoding="utf-8")
         fb = d / "feedback.jsonl"
         if not fb.exists():
             fb.write_text("", encoding="utf-8")  # runtime appends feedback here

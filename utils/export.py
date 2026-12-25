@@ -7,18 +7,23 @@ Final-document export (Stage 0 plan §16). Pure file I/O, no model.
 `owner` stands in for `profile_id` until the profile layer exists (§B): the
 backend passes the run owner's token id, the CLI passes "cli". Every path part
 is slugged, so no caller-supplied text can climb out of OUTPUTS_DIR.
-Writes are atomic (tmp + os.replace), like every other store in the project.
+Writes are atomic (`jsonstore.write_text`, own temp file per call), and the two files
+change together: if the second write fails, the first is put back.
 """
 
 from __future__ import annotations
 
-import os
+import logging
+import os  # noqa: F401  (tests patch export.os.replace)
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 
 import config
+from backend.jsonstore import write_text
 from state.state import Document
+
+log = logging.getLogger(__name__)
 
 _UNSAFE = re.compile(r"[^a-z0-9_-]+")
 
@@ -29,10 +34,7 @@ def _slug(text: str | None, fallback: str, limit: int = 40) -> str:
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    write_text(path, text)
 
 
 def plain_text(markdown: str) -> str:
@@ -49,11 +51,27 @@ def plain_text(markdown: str) -> str:
 
 def export_document(document: Document, *, owner: str, run_id: str,
                     role_title: str | None = None, when: datetime | None = None) -> dict[str, Path]:
-    """Write the final document as .md and .txt. Returns {"md": path, "txt": path}."""
+    """Write the final document as .md and .txt. Returns {"md": path, "txt": path}.
+
+    Raises if either write fails, with the previous pair (or no pair) left in place.
+    """
     when = when or datetime.now(timezone.utc)
     folder = config.OUTPUTS_DIR / _slug(owner, "unknown")
-    stem = f"{when:%Y-%m-%d}_{_slug(run_id, 'run')}_{_slug(role_title, document.kind or 'document')}"
+    stem = f"{when:%Y-%m-%d}_{_slug(run_id, 'run')}_{_slug(role_title, _slug(document.kind, 'document'))}"
     paths = {"md": folder / f"{stem}.md", "txt": folder / f"{stem}.txt"}
-    _atomic_write(paths["md"], document.content)
-    _atomic_write(paths["txt"], plain_text(document.content))
+    txt = paths["txt"]
+    before = txt.read_bytes().decode("utf-8") if txt.exists() else None
+    _atomic_write(txt, plain_text(document.content))
+    try:
+        _atomic_write(paths["md"], document.content)
+    except BaseException:
+        # A new .txt beside an old or missing .md would be two versions of one CV.
+        try:
+            if before is None:
+                txt.unlink(missing_ok=True)
+            else:
+                _atomic_write(txt, before)
+        except OSError as exc:
+            log.error("export: %s could not be put back (%s)", txt.name, type(exc).__name__)
+        raise
     return paths

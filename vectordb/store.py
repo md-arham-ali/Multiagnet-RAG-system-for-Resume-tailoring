@@ -20,7 +20,10 @@ Deliberately simple and explicit:
 from __future__ import annotations
 
 import logging
+import subprocess
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import chromadb
@@ -32,6 +35,7 @@ from vectordb.models import get_embedder
 log = logging.getLogger("vectordb")
 
 BACKUP_SUFFIX = "__old"     # a live collection's name while a swap is in flight
+ERASE_TIMEOUT_SECONDS = 120
 
 
 class CollectionNotFound(LookupError):
@@ -40,6 +44,10 @@ class CollectionNotFound(LookupError):
 
 class IndexModelMismatch(RuntimeError):
     """A collection was built with a different embedding model than this store embeds with."""
+
+
+class EraseFailed(RuntimeError):
+    """Deleted text could not be taken out of the store's file. Safe to try again."""
 
 
 @dataclass
@@ -61,10 +69,11 @@ class VectorStore:
         from utils.trace import log  # TEMP tracing
         # No embedder passed -> the process's shared one (#43), never a new model.
         self.embedder = embedder or get_embedder()
+        self.path: str | None = None                      # the store's folder, None in memory
         if in_memory:
             self.client = chromadb.EphemeralClient()      # nothing written to disk
         else:
-            path = str(persist_dir or config.VECTORDB_DIR)
+            path = self.path = str(persist_dir or config.VECTORDB_DIR)
             log(f"opening Chroma store at {path}")
             self.client = chromadb.PersistentClient(path=path)
 
@@ -139,12 +148,14 @@ class VectorStore:
         text: str,
         k: int = 5,
         where: Optional[dict] = None,
+        ids: Optional[list[str]] = None,
     ) -> list[Hit]:
         """Return the top-k most similar items, optionally filtered by metadata.
 
+        `ids` searches only among those records; an empty list means no hits, not all.
         k <= 0 returns [] without touching Chroma (which would raise on it).
         """
-        if self._wants_nothing(k):
+        if self._wants_nothing(k) or (ids is not None and not ids):
             return []
         from utils.trace import log  # TEMP tracing
         log(f"semantic search in '{collection}' (k={k}{', filtered' if where else ''}): {text[:50]!r}")
@@ -154,6 +165,7 @@ class VectorStore:
             query_embeddings=self.embedder.embed([text]),
             n_results=k,
             where=where or None,
+            **({} if ids is None else {"ids": ids}),
         )
         hits: list[Hit] = []
         for id_, doc, meta, dist in zip(
@@ -195,12 +207,40 @@ class VectorStore:
         or it stays retrievable beside the new one (bug#27, bug#30) and an
         account deletion leaves that account's evidence searchable. Unknown ids
         are a no-op in Chroma, and a missing collection raises CollectionNotFound.
+
+        This takes the record out of search only. Its text stays readable in
+        Chroma's file until `erase_deleted` runs.
         """
         ids = list(ids)
         if not ids:
             return 0
         self._collection(collection).delete(ids=ids)
         return len(ids)
+
+    def erase_deleted(self) -> int:
+        """Take the text of everything deleted or overwritten so far off the disk.
+
+        Call it once after a batch of deletes, not per delete: it rewrites the
+        whole file, and writes wait while it does. Covers earlier deletes too.
+        Returns how many stored writes were removed (0 in memory). Raises
+        EraseFailed; the records are out of search either way. What it does and
+        why it needs its own process: vectordb/erase.py.
+
+        Not reached: a deleted vector's numbers and record id in the saved index of
+        a collection still in use (past 1000 writes). Neither is text, and the
+        first erase after a rebuild removes the folder.
+        """
+        if self.path is None:
+            return 0
+        script = Path(__file__).with_name("erase.py")
+        try:
+            done = subprocess.run([sys.executable, "-I", str(script), self.path],
+                                  capture_output=True, text=True, timeout=ERASE_TIMEOUT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise EraseFailed(f"erasing deleted text did not finish ({type(exc).__name__})") from exc
+        if done.returncode != 0:
+            raise EraseFailed(f"erasing deleted text failed: {done.stderr.strip()[-300:]}")
+        return int(done.stdout)
 
     def drop_collection(self, collection: str) -> bool:
         """Delete a whole collection. True if one was there, False if not.
@@ -222,31 +262,33 @@ class VectorStore:
         a failure puts the old collections back instead of leaving a half-built
         index (#65.2). Renames touch no vectors, so nothing is embedded here.
         """
-        # (live name, whether the old live collection was renamed to its backup).
-        # Only a collection that got that far has anything to undo: a rename that
-        # failed leaves the live one untouched, and it must not be dropped.
+        # (live name, whether it existed). Noted before the rename, because Ctrl-C can
+        # land right after one that worked. The rollback then looks at what is there:
+        # no backup means the rename never happened, and the live one must not be dropped.
         done: list[tuple[str, bool]] = []
         try:
             for live, staged in pairs.items():
                 backup = live + BACKUP_SUFFIX
                 self.drop_collection(backup)            # left over from an interrupted swap
-                backed_up = self.exists(live)
-                if backed_up:
+                existed = self.exists(live)
+                done.append((live, existed))
+                if existed:
                     self._open(live).modify(name=backup)
-                done.append((live, backed_up))          # after the rename, not before it
                 if staged is not None:
                     self._open(staged).modify(name=live)
-        except Exception:
-            for live, backed_up in reversed(done):      # best effort, one step must not stop the rest
+        except BaseException:                           # Ctrl-C too, or no live index is left
+            for live, existed in reversed(done):        # best effort, one step must not stop the rest
                 backup = live + BACKUP_SUFFIX
                 try:
+                    if existed and not self.exists(backup):
+                        continue                        # never renamed: live is still the old index
                     self.drop_collection(live)          # the promoted one, or nothing if the promotion failed
-                    if backed_up:
+                    if existed:
                         self._open(backup).modify(name=live)
                 except Exception:
                     log.exception("swap rollback failed for %r; the old index is under %r", live, backup)
             raise
-        for live, backed_up in done:
+        for live, _ in done:
             try:
                 self.drop_collection(live + BACKUP_SUFFIX)
             except Exception:

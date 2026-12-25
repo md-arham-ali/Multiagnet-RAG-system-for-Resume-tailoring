@@ -5,8 +5,8 @@ Prompts live as YAML under prompts/<agent>/system.yaml, never hardcoded in agent
 code (Instructions #4). One way in, so prompt text stays out of the code and the
 version travels with it - log that next to eval scores (Build.md #19).
 
-Note: load_prompt is lru_cached, so a long-lived process needs a restart to see
-prompt edits.
+An edited prompt is used from the next call on: load_prompt reads the file every time
+and only the parsing is cached (audit #15).
 """
 
 from __future__ import annotations
@@ -58,13 +58,21 @@ def _version(raw, path: Path) -> int:
     raise ValueError(f"Prompt {path} has version {raw!r}; it must be a whole number.")
 
 
-@lru_cache(maxsize=None)
 def load_prompt(agent: str) -> Prompt:
-    """Load (and cache) the prompt for an agent by folder name."""
-    path = _resolve(agent)
+    """The prompt for an agent by folder name, as the file is right now.
 
+    A server used to serve the old text until it restarted (audit #15). A few KB
+    read before a model call costs nothing. Compared by content, not by file time:
+    two quick saves can share one time stamp.
+    """
+    path = _resolve(agent)
+    return _parse(agent, path, path.read_text(encoding="utf-8"))
+
+
+@lru_cache(maxsize=64)
+def _parse(agent: str, path: Path, raw: str) -> Prompt:
     if path.suffix in (".yaml", ".yml"):
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        data = yaml.safe_load(raw) or {}
         text = (data.get("system_prompt") or "").strip()
         if not text:
             raise ValueError(f"Prompt {path} has no non-empty 'system_prompt'.")
@@ -79,13 +87,16 @@ def load_prompt(agent: str) -> Prompt:
         )
 
     # .txt fallback: whole file is the prompt, version 1
-    text = path.read_text(encoding="utf-8").strip()
+    text = raw.strip()
     if not text:
         raise ValueError(f"Prompt file {path} is empty.")
     return Prompt(
         name=agent, version=1, model="", provider="",
         description="", system_prompt=text, path=path,
     )
+
+
+load_prompt.cache_clear = _parse.cache_clear     # callers from when load_prompt itself was cached
 
 
 def system_prompt(agent: str) -> str:

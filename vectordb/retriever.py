@@ -15,9 +15,13 @@ Test each independently with sample queries before any agent calls it.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Callable, Optional
 
 from vectordb.store import Hit, VectorStore
+
+# allowed(index id, metadata) -> bool: may this search see the record? None = every record.
+# `vectordb.lookup.account_filter()` gives the one for the run's account.
+Allowed = Optional[Callable[[str, dict], bool]]
 
 
 class Retriever:
@@ -26,10 +30,16 @@ class Retriever:
         self.reranker = reranker  # a vectordb.Reranker, or None
 
     # --- DONE: semantic + reranked -------------------------------------------
-    def semantic(self, collection: str, query: str, k: int = 5, where: Optional[dict] = None) -> list[Hit]:
-        """Top-k by embedding similarity."""
-
-        return self.store.query(collection, query, k=k, where=where)
+    def semantic(self, collection: str, query: str, k: int = 5, where: Optional[dict] = None,
+                 allowed: Allowed = None) -> list[Hit]:
+        """Top-k by embedding similarity, among the `allowed` records."""
+        if allowed is None or self._wants_nothing(k):
+            return self.store.query(collection, query, k=k, where=where)
+        res = self.store._collection(collection).get(where=where or None, include=["metadatas"])
+        ids = [i for i, m in zip(res["ids"], res["metadatas"]) if allowed(i, m or {})]
+        if len(ids) == len(res["ids"]):
+            return self.store.query(collection, query, k=k, where=where)
+        return self.store.query(collection, query, k=k, where=where, ids=ids)
 
     def reranked(self, collection: str, query: str, k: int = 5, fetch: int = 20, where: Optional[dict] = None) -> list[Hit]:
         """Fetch a wide candidate set, then sharpen with the cross-encoder."""
@@ -91,14 +101,16 @@ class Retriever:
         return round(cls.COVERAGE_WEIGHT * coverage
                      + (1.0 - cls.COVERAGE_WEIGHT) * overlap, 4)
 
-    def keyword(self, collection: str, query: str, k: int = 5, where: Optional[dict] = None) -> list[Hit]:
-        """Top-k by keyword/term overlap (no embeddings)."""
+    def keyword(self, collection: str, query: str, k: int = 5, where: Optional[dict] = None,
+                allowed: Allowed = None) -> list[Hit]:
+        """Top-k by keyword/term overlap (no embeddings), among the `allowed` records."""
         if self._wants_nothing(k):
             return []
 
         from rapidfuzz import utils
 
-        hits = self._all_documents(collection, where)
+        hits = [h for h in self._all_documents(collection, where)
+                if allowed is None or allowed(h.id, h.metadata)]
         terms = utils.default_process(query or "").split()
         for h in hits:
             h.score = self._keyword_score(terms, h.document)
@@ -119,19 +131,25 @@ class Retriever:
     # high beats one only a single channel likes, and neither scale can win.
     RRF_K = 60       # the constant from the RRF paper; it flattens the gap between ranks
 
-    def hybrid(self, collection: str, query: str, k: int = 5, fetch: int = 20, where: Optional[dict] = None) -> list[Hit]:
+    def hybrid(self, collection: str, query: str, k: int = 5, fetch: int = 20, where: Optional[dict] = None,
+               allowed: Allowed = None) -> list[Hit]:
         """Semantic + keyword fused by rank, deduped by id, then reranked to top-k.
 
         Without a reranker the fused order is the answer. `Hit.score` is then the
         fused score as a share of the best possible one (first in both channels
         = 1.0, first in just one = about 0.5), in [0, 1] like every other score.
         `distance` stays whatever the first channel to return the hit reported.
+
+        `allowed` leaves records out before either channel ranks. Dropping them from
+        the result instead is not enough: each channel stops at `fetch`, so other
+        accounts' records could fill it and the account's own never come back (#153).
         """
         if self._wants_nothing(k):
             return []
+        only = {} if allowed is None else {"allowed": allowed}
         channels = (
-            self.semantic(collection, query, k=fetch, where=where),
-            self.keyword(collection, query, k=fetch, where=where),
+            self.semantic(collection, query, k=fetch, where=where, **only),
+            self.keyword(collection, query, k=fetch, where=where, **only),
         )
 
         fused: dict[str, float] = {}

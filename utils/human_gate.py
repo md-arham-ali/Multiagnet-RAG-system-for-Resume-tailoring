@@ -2,7 +2,8 @@
 Reusable human gate (Instructions.md #26-28).
 
 ONE node for all four gates. gate_name says which field to surface. Shows the
-work, saves a snapshot, then interrupt() pauses the graph until someone answers.
+work, then interrupt() pauses the graph until someone answers; a snapshot is saved
+as it pauses.
 
 No input() here on purpose - it lives in the driver. That is what lets this node
 unwind so the process can exit while a human takes their time.
@@ -17,6 +18,7 @@ from state.state import (
 )
 from state.state_utils import log_state_snapshot
 from utils.trace import log
+from langgraph.errors import GraphInterrupt
 from langgraph.types import interrupt
 
 # gate -> the state field it surfaces
@@ -310,8 +312,6 @@ def _scoped_gap_answers(state: GraphState, gate_name: str, gaps: dict) -> dict:
 def human_gate(state: GraphState, gate_name: str) -> dict:
     """Surface the field, pause on interrupt(), turn the answer into GateFeedback."""
     value = surface(state, gate_name)
-    snapshot_path = log_state_snapshot(state, label=gate_name)
-    print(f"(state snapshot saved -> {snapshot_path})")
 
     extras = GATE_EXTRAS.get(gate_name, lambda s: {})(state)
     payload = {
@@ -336,7 +336,16 @@ def human_gate(state: GraphState, gate_name: str) -> dict:
     # again consumes the NEXT answer instead of replaying the bad one.
     error = None
     while True:
-        answer = interrupt(payload if error is None else {**payload, "error": error})
+        try:
+            answer = interrupt(payload if error is None else {**payload, "error": error})
+        except GraphInterrupt:
+            # The run is pausing here. The resumed node starts again from the top and
+            # interrupt() then returns, so this is the one place that runs once per
+            # pause (#48). Not on a re-ask: the state has not changed since.
+            if error is None:
+                snapshot_path = log_state_snapshot(state, label=gate_name)
+                print(f"(state snapshot saved -> {snapshot_path})")
+            raise
         error = _unreadable(gate_name, answer)
         if error is None:
             break

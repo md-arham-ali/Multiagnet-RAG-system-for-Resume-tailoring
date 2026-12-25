@@ -25,7 +25,8 @@ from state.state import CVNode, CVTree, NodeKind, SectionType
 SECTION_TITLES: list[tuple[SectionType, str]] = [
     (SectionType.EDUCATION, r"(academic)?(education|qualifications?)(background)?"),
     (SectionType.EXPERIENCE,
-     r"(work|professional|relevant|industry|research)?(experiences?|employment(history)?|internships?)"),
+     r"(work|professional|relevant|industry|research)?(experiences?|employment(history)?|internships?)"
+     r"|workhistory"),
     (SectionType.PROJECTS, r"(personal|academic|selected|key|technical|relevant)?projects?"),
     (SectionType.COURSEWORK, r"(relevant)?courses?(works?)?"),
     (SectionType.SKILLS,
@@ -38,6 +39,16 @@ SECTION_TITLES: list[tuple[SectionType, str]] = [
     (SectionType.OTHER,
      r"publications?|certifications?|certificates?|languages|interests|hobbies"
      r"|summary|objective|references|patents?|talks"),
+]
+# Headings accepted only below the header (TreeBuilder.late_section): above the first known section
+# they would end the header early, and its contact lines would be filed as CV content (#149).
+LATE_TITLES: list[tuple[SectionType, str]] = [
+    (SectionType.PROJECTS, r"(research|side|major|notable|other)projects?"),
+    (SectionType.COURSEWORK, r"(selected|key)(coursework|courses)|coursestaken"),
+    (SectionType.RESPONSIBILITIES, r"volunteerwork|volunteeringexperience"),
+    (SectionType.OTHER,
+     r"licen[sc]esandcertifications?|certificationsandlicen[sc]es|trainingandcertifications?"
+     r"|certificationsandtraining|hobbiesandinterests|interestsandhobbies|languagesknown|additionalinformation"),
 ]
 FLAT_SECTIONS = {SectionType.COURSEWORK, SectionType.ACHIEVEMENTS}
 OTHER_CAN_FOLLOW = {SectionType.EXPERIENCE, SectionType.PROJECTS,
@@ -66,6 +77,7 @@ LABEL_RE = re.compile(r"^\s*([^|:]{1,40}?)\s*:\s*(.*)$")
 
 KEEP_CAMEL = {"spaCy", "iOS", "macOS", "iPhone", "iPad", "eBay", "gRPC", "pH", "mTLS",
               "kNN", "LinkedIn", "YouTube", "PowerPoint", "PowerBI"}
+SMALL_WORDS = {"in", "of", "the", "and", "for", "to", "at", "on", "with", "by", "from"}
 WORD_TAIL = re.compile(r"(?:ed|ing|ly|tion|ment|ness|ity|ive|al|ize|ise)$")
 
 
@@ -159,7 +171,7 @@ def split_camel(tok: str) -> str:
     # out: the token, split where a lost space is likely
     if tok.strip(".,;:()") in KEEP_CAMEL or re.search(r"\.[a-z]{2,}|@|/|://", tok):
         return tok
-    lower_led = tok[:1].islower()
+    lower_led, split = tok[:1].islower(), False
     out = [tok[:1]]
     for i in range(1, len(tok)):
         if tok[i - 1].islower() and tok[i].isupper():
@@ -167,8 +179,11 @@ def split_camel(tok: str) -> str:
             while j > 0 and tok[j - 1].islower():
                 j -= 1
             word = tok[j - 1:i] if j > 0 and tok[j - 1].isupper() else tok[j:i]
-            if lower_led or (len(word) >= 5 and WORD_TAIL.search(word)):
+            # "usingElizaOS" lost one space, not two: a name's two-capital ending stays on it (M5).
+            ending = (split and word.lower() not in SMALL_WORDS and re.fullmatch(r"[A-Z]{2}\W*", tok[i:]))
+            if (lower_led and not ending) or (len(word) >= 5 and WORD_TAIL.search(word)):
                 out.append(" ")
+                split = True
         out.append(tok[i])
     return "".join(out)
 
@@ -447,6 +462,18 @@ class TreeBuilder:
         self.root.children.append(node)
         self.section, self.entry, self.last = node, None, node
 
+    def late_section(self, line: Line) -> Optional[SectionType]:
+        # Recognises the rarer headings, once the header is over (M6).
+        # in : line = current line
+        # out: its SectionType, or None
+        if self.section is None or self.section.section_type == SectionType.HEADER:
+            return None
+        s = line.clean.rstrip(": ")
+        if not looks_like_heading(s):          # "... for additional information." is a wrapped bullet
+            return None
+        key = heading_key(s)
+        return next((stype for stype, pat in LATE_TITLES if re.fullmatch(pat, key)), None)
+
     def may_open_other(self, line: Line, nxt: Optional[Line]) -> bool:
         # Decides whether an unknown title-like line starts an `other` section.
         # in : line = current line, nxt = the next line (or None)
@@ -585,7 +612,7 @@ def parse_cv(pdf: Path) -> tuple[CVTree, list[Line]]:
     builder = TreeBuilder(pdf.name)
     for i, line in enumerate(lines):
         nxt = lines[i + 1] if i + 1 < len(lines) else None
-        stype = known_section(line)
+        stype = known_section(line) or builder.late_section(line)
         if stype is None and builder.may_open_other(line, nxt):
             stype = SectionType.OTHER
         if stype is None:

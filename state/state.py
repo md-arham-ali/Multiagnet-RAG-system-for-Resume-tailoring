@@ -11,7 +11,7 @@ from enum import Enum
 from typing import Annotated, Any, Optional, Literal
 
 from langgraph.graph.message import add_messages
-from pydantic import BaseModel, BeforeValidator, Field
+from pydantic import BaseModel, BeforeValidator, Field, model_validator
 import operator
 import re
 
@@ -167,6 +167,14 @@ def merge_evidence(left: list["ProfileBlock"], right: list["ProfileBlock"]) -> l
         seen.add(block.source_id)
         merged.append(block)
     return merged
+
+
+def _own_copy(value: Any) -> Any:
+    if isinstance(value, BaseModel):
+        return value.model_copy(deep=True)
+    if isinstance(value, list):
+        return [_own_copy(v) for v in value]
+    return value
 
 
 class GapQuestion(BaseModel):
@@ -425,7 +433,10 @@ class EvalRecord(BaseModel):
 # -----------------------------------------------------------------------------
 class GateFeedback(BaseModel):
     gate: str
-    decision: str  # approve | edit | reject
+    # Closed set: decide() only tests for "reject", so any other word used to move
+    # the run on as if approved (bugs_audit_fixed.md #61). Same three words as
+    # human_gate.VALID_DECISIONS and the bridge's GateAnswer.
+    decision: Literal["approve", "edit", "reject"]
     feedback: Optional[str] = None
     edited_payload: Optional[dict[str, Any]] = None
     # Which revision round this answer belongs to (stamped by human_gate from
@@ -604,6 +615,19 @@ class GraphState(BaseModel):
     max_revisions: int = 2
     gate_feedback: Annotated[list[GateFeedback], operator.add] = Field(default_factory=list)
 
-    model_config = {"arbitrary_types_allowed": True}
+    # forbid: a misspelled field name used to build a state without that input and
+    # say nothing (#72 item 1).
+    model_config = {"arbitrary_types_allowed": True, "extra": "forbid"}
+
+    @model_validator(mode="before")
+    @classmethod
+    def _copy_artifacts(cls, data: Any) -> Any:
+        # LangGraph builds a GraphState from the stored values before every node, and
+        # Pydantic keeps model objects as they are. So a node that changed one in place
+        # changed it for every later node, with no update and no trace (#72 item 2).
+        # Each node now gets its own copies; only what it returns reaches the state.
+        if not isinstance(data, dict):
+            return data
+        return {name: _own_copy(value) for name, value in data.items()}
 
 
