@@ -1,10 +1,10 @@
 # Multi-Agent CV Tailoring System
 
 💻 **Live link:** http://3.25.67.6  
-To open it and run anything, you need the admin access token. Ask me for it, it is not in the UI.  
-To do a run: sign in, paste a job description, pick Demo or Live, then start it.  
+To open it and run anything, you need an account. Ask the owner for access. Approved accounts sign in with the password they set; admins also have an access token, which is not in the UI.  
+To do a run: sign in, upload your CV, paste a job description, pick Demo or Live, then start it.  
 At each of the four gates you can approve, edit or reject. At the end, download your patched CV.  
-The frontend has a live pipeline view, evidence search, a Build Profile page, and an audit trail for every run.
+The frontend has a live pipeline view, evidence search, a Build Profile page, a CV screen, an account page (with data export and account deletion), and an audit trail for every run.
 
 Give it a job description and your own CV. A team of agents works through it in
 order:
@@ -44,10 +44,13 @@ and every claim must trace back to a real profile record.
   produced it.
 - **Knowledge layer.** `profile` and `profile_enrich` use it today.
   - **Retrieval:** hybrid search (semantic plus keyword), re-ranked by a
-    cross-encoder.
+    cross-encoder. Each account searches only its own entries and the shared seed data.
   - **Storage:** a Chroma vector store with `bge-base` embeddings, built from a
     JSON knowledge base that is the source of truth.
-  - **Not connected yet:** the learning store and the do-not-claim check.
+  - **Learning:** corrections from gate 4 are written per account. They are not
+    read back into prompts yet.
+  - **Do-not-claim:** an exact-match guard runs inside the Document writer. The
+    Verifier's half of the check is not built.
 
 ### 2. What each agent writes
 
@@ -94,21 +97,22 @@ and every claim must trace back to a real profile record.
 | Part | State |
 |------|-------|
 | `jd_analysis`, `profile`, `profile_enrich`, `matching`, `critic` | Real, one LLM call each. |
-| `document` (CV patcher) + `cv_link` | Built, run offline only. Two LLM calls, plan answer cached. |
-| `verifier`, `evaluation` | Placeholders, labelled as such. `verifier` always passes. It is out of scope for Stage 0 (decided 2026-10-07). |
+| `document` (CV patcher) + `cv_link` | Built, run offline only. Two LLM calls, plan answer cached. On a redo it reads the critic's and verifier's findings. Not yet seen against a live model. |
+| `verifier`, `evaluation` | Placeholders, labelled as such. `verifier` always passes. `evaluation` checks only the keyword ATS score. The Verifier is out of scope for Stage 0 (decided 2026-10-07). |
 | Supervisor routing, 4 gates, revision cap, SQLite checkpointing | Built and verified. |
-| Retrieval (hybrid + re-rank) over Chroma | Built and test-covered. |
-| CV parsing + line-to-record linking | Built. All 74 lines on the test CV link correctly. |
-| Backend (FastAPI) + frontend (React/Vite) | Built. The UI shows the graph's own gates. Accounts are keyed by `profile_id`, a parked run survives a restart, and an audit and run log are kept per user. |
-| Live LLM runs | Partly proven: Groq works for four agents, Gemini and the fallback providers need fixing or re-testing (see above). |
-| Docker + CI | Backend and frontend Dockerfiles, `docker-compose.yml` and a GitHub Actions workflow (offline tests, then image builds). Written, never built locally. |
-| Learning store, do-not-claim check, Gate 5 (critique review) | Designed, not connected. |
+| Retrieval (hybrid + re-rank) over Chroma | Built and test-covered. Results are limited to the account's own entries (unrun). |
+| CV parsing + line-to-record linking | Built. Run 3 on the test CV: 73 of 74 lines matched, 1 partial. Matching fixes M1, M3, M4 and part of M5/M6 are in; M2 is open. |
+| Backend (FastAPI) + frontend (React/Vite) | Built. Accounts and tokens are in SQLite (`knowledge_base/auth/accounts.db`). Admin and user password sign-in, per-user CV uploads, runs, audit and run logs, and account and CV deletion. A parked run survives a restart. Changes since 10-27 are unrun. |
+| Live LLM runs | Partly proven: Groq works for four agents (10-24 round). Gemini and the fallback providers need re-testing. Gemini calls have a daily budget; past the limit, the next provider answers. |
+| Docker + CI + deploy | Images are built by GitHub Actions. Deployed on AWS over plain HTTP since 2026-10-27: offline tests, then image build, then deploy on each green push to `main`. |
+| Learning store | Gate-4 corrections are written per account (unrun). Reading them back into prompts (`build_context`) is not built. |
+| Do-not-claim check | Exact-match guard in the Document writer. The Verifier's detector and grounding pass are not built. |
+| Gate 5 (critique review) | Designed, not built. |
 
 **Known gaps**
-- **The loop can't use its own feedback yet.**
-  - `document` doesn't read `critique` or `verifier_report`, so a redo can't act
-    on them.
-  - The Supervisor clears both before `document` runs.
+- **The redo loop has not run live.** `document` reads the critic's and verifier's
+  findings on a redo, but neither the Critic nor the Document writer has been seen
+  against a live model.
 - **The Supervisor doesn't wait for the verifier.** It acts on the critic's
   verdict before the verifier runs. The agreed design is to decide only after
   both have finished.
@@ -118,27 +122,39 @@ and every claim must trace back to a real profile record.
 - **Live runs are unfinished.** The Critic's findings and the Document writer
   have not been seen against a live model, and the planner tends to answer
   `keep` for every node.
-- **About 40 tests still fail,** tracked as bug #117. The suite is saved per
-  run in `logs/testruns/`.
+- **Tests.** The last saved full test run (2026-10-27) was green. The work since
+  then has not been run in the full suite, so expect failures until `pytest` is
+  run. The suite is saved per run in `logs/testruns/`.
 - **Most "fixed" claims in the bug log are offline-only:** they were checked by
   compiling or reading the code, not by a live run. The open and partly fixed
   bugs are listed in [`context/bugs_audit_fixed.md`](context/bugs_audit_fixed.md).
-- **Profiles are still one flat `profiles.json`.** The per-user store described
-  under Next is not built.
+- **Account data is in SQLite; the profile index is still shared.** Accounts,
+  tokens, credentials and per-user state are in `knowledge_base/auth/accounts.db`.
+  The profile index is still one shared Chroma collection, and the per-profile
+  vaults described under Next are not built. The old `profiles.json`,
+  `tokens.json` and `requests.json` files are imported once and then frozen as a
+  rollback.
+- **Several server processes would split state.** The closing mark, the demo
+  limit, the sign-in throttle and the run registry live in one process's memory.
+  Run one worker.
 - **`agents/CV_Link.py` has a capital letter in its name.** Every import spells it
   `CV_Link`, so it works on case-sensitive (Linux) filesystems too; keep that spelling
   in new imports.
 
 **Next**
-1. Make `document` read the critique and verifier report.
-2. Do a live run on the test CV to check both Document prompts.
-3. Stage 0 (approved 2026-09-27), in milestones:
-   - M0, a green baseline: fix the outdated `StubGraph` tests, get `pytest`
-     green, one gated offline run, a smoke test, then commit;
-   - a profile store per user, in SQLite with one Chroma collection each;
+1. Run the full suite (`python scripts/dev.py test`) and fix what fails. The work
+   since 10-27 has never been run.
+2. Do a live run on the test CV to check both Document prompts and the Critic's
+   findings.
+3. Finish Stage 0 (approved 2026-09-27):
+   - a per-profile data layer: one vault per account, with its own database and
+     Chroma collection (designed, not built);
    - an intake interview for new users;
-   - build and test the Docker images, then a public deploy on synthetic data.
-4. Later: the Verifier, the learning store and the do-not-claim check.
+   - HTTPS and a domain;
+   - a restore test for the server's backups (the runbook is in
+     `context/Deploy.md` and has not been run).
+4. Later: the Verifier, the learning selector (`build_context`), and the Verifier's
+   half of the do-not-claim check.
 
 ---
 
@@ -147,27 +163,34 @@ and every claim must trace back to a real profile record.
 All environment variables are read in one place: [`config.py`](config.py). The
 template is [`.env.example`](.env.example).
 
-| Agent | `TEST_MODE=dev` | `TEST_MODE=eval` |
-|-------|-----------------|------------------|
-| `jd_analysis`, `profile`, `profile_enrich`, `matching`, `verifier`, `evaluation` | Groq Llama 3.3 70B | Groq Llama 3.3 70B |
-| `document` (writer), `critic` | Groq Llama 3.3 70B | Gemini 2.5 Flash |
-| `document_plan` (planner) | Groq Llama 3.3 70B | Groq Llama 3.3 70B |
+Each agent's primary provider is set in `MODEL_CONFIG` in `config.py`. When a
+call fails, `agents/base.py` moves to the next provider.
+
+| Agent | Primary provider |
+|-------|------------------|
+| `jd_analysis`, `profile`, `matching`, `document_plan` (planner) | Groq Llama |
+| `profile_enrich`, `verifier` | Cerebras Llama |
+| `document` (writer), `critic` | Gemini Flash |
+| `evaluation` | OpenRouter (free model) |
 
 | Setting | What it does |
 |---------|--------------|
-| `TEST_MODE` | `dev` puts every agent on Groq; `eval` moves Document and Critic to Gemini. |
+| `TEST_MODE` | `dev` (default) or `eval`. Sets which provider keys the startup check requires. |
 | `USE_FAKE_LLM=1` | Offline: a local fake LLM, no keys and no network. Overrides everything else. Can also be set per run from the UI. |
 | `USE_OPENAI=1` | Sends every agent to `OPENAI_MODEL` (default `gpt-4o-mini`). |
-| `GROQ_API_KEY`, `GOOGLE_API_KEY`, `OPENAI_API_KEY` | Provider keys. |
+| `GROQ_API_KEY`, `GOOGLE_API_KEY`, `OPENAI_API_KEY`, `CEREBRAS_API_KEY`, `OPENROUTER_API_KEY` | Provider keys. |
 | `EMBEDDING_MODEL`, `RERANKER_MODEL` | Local models: `bge-base-en-v1.5` and `bge-reranker-base`. |
-| `CV_DEFAULT_PATH` | The CV every UI run starts from. Defaults to `knowledge_base/input/CV_test.pdf`. |
+| `CV_DEFAULT_PATH` | The sample CV, used as the admin and demo fallback when an account has uploaded none. Defaults to `knowledge_base/input/CV_test.pdf`. |
 | `PLAN_CACHE` | `1` caches the Document planner's answer in `logs/plan_cache/`; `0` calls the model every time. |
-| `ADMIN_TOKEN`, `DEFAULT_RUN_ALLOWANCE` | Access control for the web UI: the admin credential, and how many runs each issued token gets. |
+| `ADMIN_TOKEN` | The admin credential for the web UI. Admins can also sign in with a password. |
+| `DEFAULT_RUN_ALLOWANCE` | Starting run allowance for new non-admin accounts (default 2). Demo runs do not use it. |
+| `GEMINI_DAILY_LIMIT`, `GEMINI_ALERT_THRESHOLD` | Gemini calls per day (default 1500; alert at 1200). Past the limit, the next provider answers (`agents/gemini_budget.py`). |
+| `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL`, `LANGFUSE_ENABLED` | Tracing runs when both keys are set. `LANGFUSE_ENABLED=0` turns it off even when they are set. |
+| `THROTTLE_TRUST_IP` | Off by default. Trust the client address for the sign-in throttle only behind a proxy that sets it. |
+| `STREAM_ALLOW_TOKEN_QUERY` | Default on: the run stream still accepts `?token=`. Set to `0` once no client uses it. |
+| `KB_AUTH_DIR`, `CV_UPLOADS_DIR`, `RUNS_DIR`, `LOGPLANE_DIR`, `CHECKPOINT_DB`, `OUTPUTS_DIR` | Where account data, CV uploads, run logs, the log plane, checkpoints and exports are kept. The defaults are inside the project folder. |
 
 **Defined in `config.py` but not used yet:**
-- fallback chains (`CEREBRAS_API_KEY`, `OPENROUTER_API_KEY`);
-- Langfuse tracing;
-- the Gemini daily budget guard;
 - `DATABASE_URL`, kept for a future Postgres checkpointer (SQLite is what's in
   use).
 
@@ -177,24 +200,24 @@ template is [`.env.example`](.env.example).
 
 ```
 .
-├── agents/            # one node per agent + supervisor (routing, gates) + base (LLM calls)
+├── agents/            # one node per agent + supervisor (routing, gates) + base (LLM calls) + gemini_budget
 ├── state/             # GraphState and every typed artifact (Pydantic)
 ├── prompts/           # one folder per agent, versioned system.yaml
-├── vectordb/          # embeddings, Chroma store, retriever, re-ranker, ingest
-├── utils/             # human gates, checkpointer, CV parsing/editing (cv_handling/), plan cache
-├── knowledge_base/    # profile, documents, do_not_claim, instructions, learning (+ chroma index)
-├── learning/          # learning store (exemplars, corrections) — not wired in yet
-├── evaluation/        # deterministic ATS check — not wired in yet
-├── backend/           # FastAPI bridge: auth, runs, gate relay to the UI
+├── vectordb/          # embeddings, Chroma store, retriever, re-ranker, ingest, erase
+├── utils/             # human gates, checkpointer, CV parsing/editing (cv_handling/), final review, plan cache
+├── knowledge_base/    # profile, documents, do_not_claim, instructions, learning, auth (accounts.db), chroma index
+├── learning/          # learning store (account-scoped corrections and feedback); the selector is not built
+├── evaluation/        # keyword ATS check, wired into the Evaluation node; other checks not built
+├── backend/           # FastAPI: auth, runs, CV uploads, admin, log plane, gate relay to the UI
 ├── frontend/          # React + Vite single-page app (Docker/nginx image included)
-├── scripts/           # runners: graph, single agent, dev launcher, KB build, demos
+├── scripts/           # runners: graph, single agent, dev launcher, KB build, storage and system checks, demos
 ├── tests/             # pytest suite
 ├── context/           # project docs: work log, per-role design notes, bug lists
 ├── docs/diagrams/     # the diagrams in this README
 ├── config.py          # the only place env vars are read
 ├── Dockerfile         # backend image (frontend has its own in frontend/)
 ├── docker-compose.yml # backend + frontend together
-├── .github/workflows/ # CI: offline tests, then Docker image builds
+├── .github/workflows/ # CI: offline tests, image builds, deploy on green main
 └── main.py            # config + prompt self-check, no API calls
 ```
 
@@ -236,12 +259,15 @@ python scripts/dev.py up
 
 # tests
 python scripts/dev.py test
+
+# read-only check of the stored data
+python scripts/check_storage.py --scan
 ```
 
-- **Docker (not built yet):** `docker compose up --build` starts the backend
-  and the nginx frontend. It defaults to the fake LLM; set
-  `COMPOSE_USE_FAKE_LLM=0` to go live. `python scripts/dev.py up --docker` does
-  the same for local development. The choices behind it are in
+- **Docker:** `docker compose up --build` starts the backend and the nginx
+  frontend. It defaults to the fake LLM; set `COMPOSE_USE_FAKE_LLM=0` to go live.
+  `python scripts/dev.py up --docker` does the same for local development. CI
+  builds the same images on each push. The choices behind it are in
   [`context/final_docker_descision.md`](context/final_docker_descision.md).
 - **Smoke test a running backend:** `python scripts/dev.py smoke`.
 - **Interactive run:** `run_graph.py` without `--auto-approve` stops at each gate
@@ -253,59 +279,65 @@ python scripts/dev.py test
 
 ## Live deployment
 
-The project is hosted at **`http://<SERVER_IP>`** (placeholder; replace with the
-real address). The page you reach is the web UI, served by nginx. Port 80 is
+The project is hosted at **`http://3.25.67.6`**. It is plain HTTP, with no HTTPS
+or domain yet. The page you reach is the web UI, served by nginx. Port 80 is
 the only published port, and the API sits behind it.
 
-> **For now, only the admin can start a run.** Everyone else can request an
-> account, but no run is open to them yet.
+> **Live runs are admin-only for now.** Approved accounts can run in Demo mode.
+> Everyone else requests access, and the owner approves it.
 
 ### 1. Get the admin token
 
 The admin token is the `ADMIN_TOKEN` value in the server's `.env`. It is not
-issued through the UI.
+issued through the UI. Admins can also sign in with a password, set up with the
+admin CLI (`python -m backend.admin_cli`).
 
 - **Owner:** read it from the `.env` on the server. If it is empty, generate
   one, set it and restart the backend:
   ```bash
   python -c "import secrets; print(secrets.token_urlsafe(32))"
   ```
-- **Everyone else:** ask the owner for it. With an empty `ADMIN_TOKEN`, nobody
-  can administer the system and no user token can be issued.
+- **Everyone else:** you don't need the token. Request access on the sign-in
+  screen and set a password; the owner approves the request.
+- The owner must set `ADMIN_TOKEN`. With it empty, nobody can administer the
+  system and no user can be approved.
 - Treat it like a password. Never commit it or paste it into a shared chat.
 
 ### 2. Access it
 
-1. Open `http://<SERVER_IP>` in a browser.
-2. Sign in with the admin token.
-3. The Account page then shows your role and your runs.
+1. Open `http://3.25.67.6` in a browser.
+2. Sign in: an admin with the admin token or admin password, or an approved user
+   with the password they set.
+3. The Account page then shows your role, your runs, your CV and your data export.
 
 ### 3. Execute a run
 
-1. Open the run screen and paste a job description.
-2. Choose the mode:
-   - **Demo (offline):** a fake LLM, no provider keys used. This is the
-     default for the Docker deployment.
-   - **Live:** real models. The server needs its provider keys set, and it
-     refuses a live run when they are missing.
-3. Start the run, then work through the four human gates, approving, editing
+1. Upload your CV on the CV screen. An admin without an upload uses the sample CV.
+2. Open the run screen and paste a job description.
+3. Choose the mode:
+   - **Demo (offline):** a fake LLM, no provider keys used. Open to every
+     approved account. It does not use the run allowance. Starts are capped at
+     20 per hour per account.
+   - **Live:** real models. Admin-only for now. The server needs its provider
+     keys set, and it refuses a live run when they are missing.
+4. Start the run, then work through the four human gates, approving, editing
    or rejecting at each.
-4. Download the patched CV at the end.
+5. Download the patched CV at the end.
 
 **Which CV is used.** A run uses the CV the account uploaded. An admin with no
-upload falls back to the shared sample CV, which is labelled as a sample. If
-that file is missing on the server, the run is refused with "No CV is
-configured on the server."
+upload falls back to the shared sample CV, which is labelled as a sample.
+Deleting a CV erases its text from past runs. If the sample file is missing on
+the server, the run is refused with "No CV is configured on the server."
 
-**Run limits.** The admin is never counted against an allowance.
-`DEFAULT_RUN_ALLOWANCE` (default 2) applies only to issued user tokens, which
-are not in use yet.
+**Run limits.** The admin is never counted against an allowance. Other accounts
+get a run allowance that the admin sets; `DEFAULT_RUN_ALLOWANCE` (default 2) is
+the starting value. Demo runs do not use the allowance. Live runs do.
 
-### 4. Other accounts (later)
+### 4. Other accounts
 
-A visitor can submit an access request. The admin approves it, which issues a
-user token exactly once. Approval does not open runs to them yet; see the note
-at the top of this section.
+A visitor requests access and sets a password on the sign-in screen. The admin
+approves the request. An approved account can sign in and run in Demo mode.
+Live runs stay admin-only until the owner opens them.
 
 ---
 
