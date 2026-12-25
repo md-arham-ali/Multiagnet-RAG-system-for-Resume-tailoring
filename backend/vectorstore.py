@@ -50,6 +50,16 @@ def profile_index_problem() -> str | None:
         client = chromadb.PersistentClient(path=str(config.VECTORDB_DIR))
         names = [getattr(c, "name", c) for c in client.list_collections()]
         if PROFILE_COLLECTION not in names:
+            # A rebuild killed between the two renames in VectorStore.swap
+            # leaves the live index under `<name>__old` (KB handover KB-2):
+            # say so, or the operator rebuilds from scratch without knowing
+            # the old index is one rename away. Suffix must match
+            # vectordb.store.BACKUP_SUFFIX (as routes/kb.py's copy does).
+            backup = f"{PROFILE_COLLECTION}__old"
+            if backup in names:
+                return (f"the {PROFILE_COLLECTION!r} collection is missing but {backup!r} "
+                        f"exists: a rebuild was interrupted mid-swap. Rename {backup!r} back "
+                        f"to {PROFILE_COLLECTION!r}, or rebuild with scripts/build_vectordb.py")
             return (f"the {PROFILE_COLLECTION!r} collection has not been built; "
                     f"build it with scripts/build_vectordb.py")
         col = client.get_collection(name=PROFILE_COLLECTION, embedding_function=None)

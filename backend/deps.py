@@ -20,7 +20,7 @@ from typing import Annotated
 
 from fastapi import Depends, Header, HTTPException
 
-from backend.auth import store
+from backend.auth import store, user_accounts
 
 
 class ScopeError(Exception):
@@ -104,7 +104,12 @@ def require_auth(authorization: Annotated[str | None, Header()] = None) -> dict:
     scheme, _, raw = authorization.partition(" ")
     if scheme.lower() != "bearer" or not raw.strip():
         raise HTTPException(401, "Invalid or missing access token")
-    return _identity_or_401(raw.strip())
+    identity = _identity_or_401(raw.strip())
+    if user_accounts.is_closing(identity.get("profile_id")):
+        # 409, not 401: if the delete stops part way, the person must still be
+        # signed in to press it again (DEC-402).
+        raise HTTPException(409, user_accounts.CLOSING)
+    return identity
 
 
 def require_admin(identity: Annotated[dict, Depends(require_auth)]) -> dict:
@@ -114,15 +119,85 @@ def require_admin(identity: Annotated[dict, Depends(require_auth)]) -> dict:
     return identity
 
 
-def identity_from_query_token(token: str | None) -> dict:
-    """SSE only. EventSource cannot set headers, so the token rides as ?token=.
+def bearer_of(authorization: str | None) -> str | None:
+    """The raw credential in an `Authorization: Bearer` header, else None."""
+    scheme, _, raw = (authorization or "").partition(" ")
+    return raw.strip() if scheme.lower() == "bearer" and raw.strip() else None
 
-    Deliberately confined to the events route — every other route uses the
-    Authorization header, keeping tokens out of logs and browser history.
+
+def is_break_glass(raw: str | None) -> bool:
+    """Is this bearer the shared `ADMIN_TOKEN`? Compared exactly as
+    `store.check_token` does, without opening the database."""
+    import secrets
+    import config
+    if not raw or not config.ADMIN_TOKEN:
+        return False
+    return secrets.compare_digest(raw.encode("utf-8", "surrogatepass"),
+                                  config.ADMIN_TOKEN.encode("utf-8"))
+
+
+def audit_actor(identity: dict | None, authorization: str | None = None) -> str:
+    """The audit `actor` for a verified caller (B8, S13): one rule for every
+    route, never a caller-typed value.
+
+    - an admin session: `admin:<username>` (the verified session's name);
+    - the break-glass `ADMIN_TOKEN`: `admin:@token` (`@` is refused in admin
+      names, so the two cannot collide);
+    - any user account: `account`, with the account in the entry's
+      `profile_id` (the verified principal; the word stays as before, pinned
+      by the owner's tests);
+    - nobody resolved: `anonymous`.
+
+    The identity alone cannot tell break-glass from a session named "admin"
+    (`identity_of` keeps 5 pinned keys), so the route passes its
+    `Authorization` header. A direct in-process call with no header gets
+    `admin:<identifier>`, i.e. `admin:admin` for the break-glass identity.
+    """
+    if not identity:
+        return "anonymous"
+    if identity.get("role") != "admin":
+        return "account"
+    if is_break_glass(bearer_of(authorization)):
+        return "admin:@token"
+    return f"admin:{identity.get('identifier') or 'admin'}"
+
+
+def client_host(request) -> str | None:
+    """The address a throttle counts a caller under (S15): `request.client.host`
+    as uvicorn reports it. Never parsed from `X-Forwarded-For` here: a client
+    that can set the header would pick its own key per request. Behind nginx
+    this is nginx's address until uvicorn trusts the proxy (B12)."""
+    client = getattr(request, "client", None) if request is not None else None
+    return client.host if client else None
+
+
+def require_user(identity: Annotated[dict, Depends(require_auth)]) -> dict:
+    """A user account (token or password session), never the admin: the admin
+    identity has no `profiles` row, so a write keyed on its profile_id would
+    break a foreign key (B5 spec §13.4). 403, not 401: the credential is fine."""
+    if identity["role"] == "admin":
+        raise HTTPException(403, "This is for user accounts, not the admin.")
+    return identity
+
+
+def stream_token_query_allowed() -> bool:
+    """`config.STREAM_ALLOW_TOKEN_QUERY` (B6 §2). True until the frontend opens
+    streams with tickets, then the owner flips it off; read through getattr so
+    the backend works before the Pipeline Infra lane adds the flag (DEC-242)."""
+    import config
+    return bool(getattr(config, "STREAM_ALLOW_TOKEN_QUERY", True))
+
+
+def identity_from_query_token(token: str | None) -> dict:
+    """SSE only, and only while `stream_token_query_allowed()`: the old way,
+    the account's credential as ?token=. Being retired by stream tickets (B6)
+    because every access log on the way writes the URL. Deliberately confined
+    to the events route; every other route uses the Authorization header.
     """
     return _identity_or_401(token)
 
 
 Identity = Annotated[dict, Depends(require_auth)]
+UserIdentity = Annotated[dict, Depends(require_user)]
 AdminIdentity = Annotated[dict, Depends(require_admin)]
 Caller = Annotated[Scope, Depends(require_scope)]

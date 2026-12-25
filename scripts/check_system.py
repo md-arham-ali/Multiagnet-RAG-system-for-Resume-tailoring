@@ -386,7 +386,9 @@ def scenario_happy(tmp: Path, fakes: SimpleNamespace, verbose: bool) -> None:
 
     section("happy: state reached each prompt")
     first_ev = v["evidence"][0].source_id if v["evidence"] else "<no evidence>"
-    doc_head = v["document"].content[:30] if v["document"] else "<no document>"
+    # The Critic gets the draft without contact details (#147), so expect that text, whole.
+    from utils.cv_handling.cv_edit import apply_edits, render_without_contact
+    reviewed = render_without_contact(apply_edits(v["cv_tree"], v["document_patches"].edits))
     needs = {
         "jd_analysis": [JD],
         "profile": ["REQUIREMENT: Python", "EVIDENCE:"],
@@ -394,12 +396,18 @@ def scenario_happy(tmp: Path, fakes: SimpleNamespace, verbose: bool) -> None:
         "matching": ["REQUIREMENTS TO SCORE", first_ev],
         "document_plan": ["CV SECTIONS", "UNMET MUST-HAVES"],
         "document": ["LINES TO WRITE", "EVIDENCE (cite by id"],
-        "critic": ["RUBRIC:", "Relevance", "DOCUMENT:", doc_head],
+        "critic": ["RUBRIC:", "Relevance", "DOCUMENT:", reviewed],
     }
     for agent, parts in needs.items():
         sent = calls(agent)[0]["prompt"] if calls(agent) else ""
         for part in parts:
             check(f"{agent} prompt contains {part[:40]!r}", part in sent)
+    # `reviewed` would also be found inside a prompt holding the whole CV, so look for the header itself.
+    # Fixed labels, no detail: every check is saved to logs/testruns/, and this is contact data.
+    header = v["document"].content[:30]
+    critic_prompt = calls("critic")[0]["prompt"] if calls("critic") else header
+    check("the sample CV has contact details to leave out", header not in reviewed)
+    check("the critic prompt does not contain the CV's contact header", header not in critic_prompt)
 
     section("happy: every GraphState field")
     gap_texts = {q.requirement: GAP_TEXT.format(req=q.requirement) for q in v["gap_questions"]}
@@ -514,7 +522,7 @@ def scenario_edit(tmp: Path, fakes: SimpleNamespace, verbose: bool) -> None:
     section("edit: gate 4 writes the human's CV back")
     check("run reaches DONE (edit advances like approve)", v["stage"] == Stage.DONE, str(v["stage"]))
     check("final document is the human's text", v["document"].content == EDIT_TEXT.strip() + "\n",
-          repr(v["document"].content[:60]))
+          f"{len(v['document'].content)} characters")      # no text: saved to logs/testruns/, may be the contact header
     last = [f for f in v["gate_feedback"] if f.gate == "gate4_document"][-1]
     draft_seen = run.gates[-1]["value"]["content"]
     check("the draft the human saw is kept next to their edit",

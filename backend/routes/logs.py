@@ -11,9 +11,11 @@ discipline as every other admin route in this package).
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from typing import Annotated
 
-from backend import logplane
+from fastapi import APIRouter, Header, HTTPException
+
+from backend import admin_reads, logplane
 from backend.deps import AdminIdentity, Caller
 
 router = APIRouter()
@@ -49,9 +51,41 @@ def logs_mine(scope: Caller, kind: str | None = None, run_id: str | None = None,
                               since=since, cursor=cursor, limit=limit)
 
 
+MAX_EVENTS = 10
+
+
+def _checked_events(events: str | None) -> list[str] | None:
+    """`events=a,b,c` (B7, A26): at most MAX_EVENTS names, blanks dropped. More
+    is a 400, like an unknown kind, never a silently shortened filter."""
+    if events is None:
+        return None
+    names = [e.strip() for e in events.split(",") if e.strip()]
+    if len(names) > MAX_EVENTS:
+        raise HTTPException(400, f"At most {MAX_EVENTS} event names at once.")
+    return names or None
+
+
 @router.get("/admin/logs")
 def admin_logs(identity: AdminIdentity, kind: str | None = None, profile_id: str | None = None,
                 run_id: str | None = None, event: str | None = None, since: str | None = None,
-                cursor: str | None = None, limit: int = 100):
-    return logplane.query(_checked_kind(kind), profile_id=profile_id, run_id=run_id,
-                           event=event, since=since, cursor=cursor, limit=limit)
+                cursor: str | None = None, limit: int = 100, actor: str | None = None,
+                until: str | None = None, events: str | None = None,
+                authorization: Annotated[str | None, Header()] = None):
+    """Unprojected, admin-only. B7 (A26) adds `actor` (`admin` also matches
+    every `admin:<name>`; anything else is exact: `cli`, `account`,
+    `anonymous`, `admin:@token`), `until` (exclusive) and `events` (comma
+    list). `profile_id` is the account filter. Old `account` lines carry no
+    name in the actor; filter those by `profile_id`.
+
+    Reading it is recorded, or refused with a 503 (DEC-400): narrowed to an
+    account or a run, one line per account in the page; unnarrowed, one line
+    naming nobody. With a full disk this view is closed too: the reason is then
+    in the server's own output."""
+    result = logplane.query(_checked_kind(kind), profile_id=profile_id, run_id=run_id,
+                           event=event, since=since, cursor=cursor, limit=limit,
+                           actor=actor, until=until, events=_checked_events(events))
+    narrowed = profile_id is not None or run_id is not None
+    admin_reads.record_once(identity, authorization,
+                            [e.get("profile_id") for e in result["entries"]] if narrowed else [None],
+                            "logs")
+    return result

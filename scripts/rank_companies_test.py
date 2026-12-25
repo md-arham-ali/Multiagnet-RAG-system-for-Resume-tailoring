@@ -8,7 +8,8 @@ Direction matters and is easy to get backwards:
 
 Per company, retrieve the best CV chunks and collapse them into ONE score via
 company_score. Higher = that company's work is better covered by the CV.
-Runs semantic AND hybrid so the two rankings can be compared.
+Runs semantic AND hybrid so the two rankings can be compared. Compare the ORDER, not
+the numbers: a hybrid score is a share from fused ranks, not a similarity.
 
 Usage:  python scripts/rank_companies_test.py
 Sandbox only, never touches knowledge_base/.

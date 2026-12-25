@@ -32,7 +32,7 @@ from pydantic import BaseModel
 import config
 from state.state import (
     CVTree, Document, FitReport, GraphState, LineLink, MatchResult, ProfileBlock, Requirement,
-    Requirements, Stage, Support,
+    Requirements, Stage, Support, merge_evidence,
 )
 from state.state_utils import update_state
 from vectordb.lookup import profile_blocks
@@ -235,6 +235,20 @@ def seed_missing(state: GraphState, agent: str) -> GraphState:
     return update_state(state, **missing) if missing else state
 
 
+def thread_output(state: GraphState, output: dict) -> GraphState:
+    """The state the next node sees, combined the way the graph combines it.
+
+    update_state overwrites. document.node returns only the blocks it fetched on top of
+    the retrieved ones, so the Critic was shown citations with no evidence behind them.
+    """
+    changes = dict(output)
+    if "evidence" in changes:
+        changes["evidence"] = merge_evidence(state.evidence, changes["evidence"])
+    if "prompt_versions" in changes:
+        changes["prompt_versions"] = {**state.prompt_versions, **changes["prompt_versions"]}
+    return update_state(state, **changes)
+
+
 def main() -> int:
     agents = sys.argv[1:] or COMPLETED
 
@@ -251,7 +265,7 @@ def main() -> int:
             print(f"\n{key}:\n{render(value)}")
 
         # thread this output into what the next node sees
-        state = update_state(state, **output)
+        state = thread_output(state, output)
 
     return 0
 

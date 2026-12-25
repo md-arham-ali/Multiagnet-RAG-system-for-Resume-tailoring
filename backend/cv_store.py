@@ -19,7 +19,10 @@ File name is `{sha256(content)[:12]}.pdf`, never the uploaded name: this is
 what keeps `agents/CV_Link.py`'s skip-if-already-linked check
 (`cv_tree.source_file == pdf.name`) correct across re-runs, and keeps PII out
 of the path. Re-uploading byte-identical content is a no-op on an already
-confirmed CV, so it can't accidentally demote the current CV back to pending.
+confirmed CV, so it can't accidentally demote the current CV back to pending;
+`ingest_upload` then says so (`stored`: "current" or "kept") and returns the
+stored summary, so the client never mistakes it for a pending upload it may
+throw away with DELETE (backend/bugs.md D1, DEC-243).
 
 See backend/bugs.md, "2026-10-09 (later)" and frontend/design.md for the full
 contract this backs.
@@ -29,11 +32,14 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 import config
+from backend.auth import user_accounts
 from backend.jsonstore import lock_for, read_json, update_json, write_json
 from state.state import NodeKind, SectionType
 
@@ -54,6 +60,16 @@ class CvNoSections(Exception):
     """Text was read, but no known section heading was found."""
 
 
+class CvReplaced(Exception):
+    """An unconfirmed upload of this owner's that a newer upload replaced."""
+
+
+class CvAccountClosing(Exception):
+    """The account is being deleted, or already is: nothing may be stored for it."""
+
+
+_STRAY_SECONDS = 600   # an upload is parsed in seconds; older is a leftover
+_REPLACED_KEPT = 20     # ids of replaced uploads remembered per owner (DEC-424)
 _SUMMARY_KEYS = ("id", "filename", "size_bytes", "pages", "uploaded_at")
 
 
@@ -144,6 +160,32 @@ def current_summary(owner: str) -> dict | None:
     return _public_summary(entry) if entry and entry["status"] == "confirmed" else None
 
 
+def pending_summary(owner: str) -> dict | None:
+    """The owner's upload that was stored but never confirmed, or None.
+    Until now it was listed nowhere - not current, not older - so a CV left
+    unconfirmed (tab closed, Cancel failed) sat on disk out of the owner's
+    sight until the next upload replaced it (DEC-411). At most one exists:
+    _commit_pending evicts any other pending entry."""
+    index = read_json(_index_path(owner), default=None) or {}
+    pending = [entry for entry in (index.get("cvs") or {}).values()
+               if entry.get("status") == "pending"]
+    if not pending:
+        return None
+    return _public_summary(max(pending, key=lambda e: e.get("uploaded_at") or ""))
+
+
+def older_summaries(owner: str) -> list[dict]:
+    """The owner's stored CVs that are not the current one, newest first, so
+    they can be found and deleted (DEC-410). Includes a "deleted" entry whose
+    file was kept for a run before DEC-401. Not a pending upload: that one
+    belongs to the upload screen, and the next upload replaces it."""
+    index = read_json(_index_path(owner), default=None) or {}
+    current = index.get("current_id")
+    older = [entry for cv_id, entry in (index.get("cvs") or {}).items()
+             if cv_id != current and entry["status"] != "pending"]
+    return [_public_summary(e) for e in sorted(older, key=lambda e: e["uploaded_at"], reverse=True)]
+
+
 def resolve_path(owner: str) -> tuple[Path, dict] | None:
     """(file path, CvSummary) for the owner's current CV, for a run to tailor.
     None if there is none, or its file has gone missing from under the index."""
@@ -189,12 +231,31 @@ def export_files(owner: str):
 
 
 def ingest_pending(owner: str, content: bytes, filename: str, max_pages: int) -> tuple[dict, dict]:
+    """`ingest_upload` without the `stored` answer: (summary, preview)."""
+    summary, preview, _ = ingest_upload(owner, content, filename, max_pages)
+    return summary, preview
+
+
+def ingest_upload(owner: str, content: bytes, filename: str,
+                  max_pages: int) -> tuple[dict, dict, str]:
     """Validate + store `content` as a pending CV. Runs CPU work (PDF parsing),
     so the caller (backend/routes/cv.py) must run this off the event loop.
 
-    Raises CvUnreadable / CvTooManyPages / CvNoText / CvNoSections; the file is
-    cleaned up on every failure path, nothing partial is left on disk.
+    Returns (summary, preview, stored). `stored` is "pending" for a new or
+    still-pending upload; "current" / "kept" when the same bytes are already
+    a confirmed CV (current, or an older one kept on file), and then `summary`
+    is that stored entry (its own filename and `uploaded_at`), nothing new
+    having been written (D1).
+
+    Raises CvUnreadable / CvTooManyPages / CvNoText / CvNoSections /
+    CvAccountClosing; the file is cleaned up on every failure path, nothing
+    partial is left on disk.
     """
+    # An upload can outlive the delete of its account (a slow body, a long
+    # parse). Checked again under the lock in _commit_pending; here so that the
+    # PDF is not written, nor the deleted folder made again, for nothing.
+    if user_accounts.is_closing(owner):
+        raise CvAccountClosing()
     from pypdf import PdfReader
 
     from utils.cv_handling.cv_extract import has_sections, has_text, parse_cv
@@ -235,13 +296,13 @@ def ingest_pending(owner: str, content: bytes, filename: str, max_pages: int) ->
             "pages": n_pages,
             "uploaded_at": _now(),
         }
-        _commit_pending(owner, tmp_path, summary)
+        summary, stored = _commit_pending(owner, tmp_path, summary)
     finally:
         tmp_path.unlink(missing_ok=True)  # moved on success; gone either way
-    return summary, preview
+    return summary, preview, stored
 
 
-def _commit_pending(owner: str, tmp_path: Path, summary: dict) -> None:
+def _commit_pending(owner: str, tmp_path: Path, summary: dict) -> tuple[dict, str]:
     """Move a validated upload into place and index it as pending, under the
     index's lock so the file and its entry land together (#68 item 5).
 
@@ -249,19 +310,42 @@ def _commit_pending(owner: str, tmp_path: Path, summary: dict) -> None:
     created it: `{sha}.pdf` may already be an indexed CV with identical bytes.
     Evicted pending files go only after the write, so a failure never leaves
     the index naming a file that's already gone.
+
+    Returns (summary, stored): the new pending summary and "pending", or the
+    already-confirmed entry's own summary and "current" / "kept".
     """
     index_path = _index_path(owner)
     sha = summary["id"]
     stored_name = f"{sha}.pdf"
     target = _cv_dir(owner) / stored_name
     with lock_for(index_path):
+        # `delete_all` takes this lock after the account is marked: an upload is
+        # either swept with the rest or refused here (DEC-402).
+        if user_accounts.is_closing(owner):
+            raise CvAccountClosing()
         index = read_json(index_path, default=_empty_index()) or _empty_index()
         existing = index["cvs"].get(sha)
         if existing and existing["status"] == "confirmed":
-            return  # byte-identical re-upload of the current CV: no-op
+            # Byte-identical re-upload of a confirmed CV: no-op. Report what is
+            # really stored, not a fresh pending summary (D1).
+            stored = "current" if index.get("current_id") == sha else "kept"
+            return _public_summary(existing), stored
         evicted = [cid for cid, entry in index["cvs"].items() if entry["status"] == "pending" and cid != sha]
-        evicted = [index["cvs"].pop(cid) for cid in evicted]
-        index["cvs"][sha] = {**summary, "stored_name": stored_name, "status": "pending"}
+        # A pending entry revived from "deleted" (D2) may still be referenced
+        # by a run: evicting it goes back to "deleted", keeping its file.
+        for cid in [c for c in evicted if index["cvs"][c].get("retained")]:
+            index["cvs"][cid]["status"] = "deleted"
+        # Remembered, so a tab still showing one of these is told what happened,
+        # not "Not your CV" (DEC-424). An id uploaded again is no longer replaced.
+        replaced = [c for c in index.get("replaced", []) if c != sha and c not in evicted] + evicted
+        if replaced or "replaced" in index:
+            index["replaced"] = replaced[-_REPLACED_KEPT:]
+        evicted = [index["cvs"].pop(cid) for cid in evicted if not index["cvs"][cid].get("retained")]
+        # `retained` survives a second re-upload of the same bytes: dropping it
+        # then would let a later eviction unlink a file a run still names.
+        retained = bool(existing) and (existing["status"] == "deleted" or existing.get("retained"))
+        index["cvs"][sha] = {**summary, "stored_name": stored_name, "status": "pending",
+                             **({"retained": True} if retained else {})}
 
         created = not target.exists()
         os.replace(tmp_path, target)
@@ -273,16 +357,22 @@ def _commit_pending(owner: str, tmp_path: Path, summary: dict) -> None:
             raise
         for entry in evicted:
             _delete_file(owner, entry)
+    return summary, "pending"
 
 
 def confirm(owner: str, cv_id: str) -> dict | None:
     """Make `cv_id` the owner's current CV. None if it is not in their index -
-    not theirs, or never existed; the caller reports both as 403."""
+    not theirs, or never existed; the caller reports both as 403. Raises
+    CvReplaced for their own upload that a newer one replaced."""
 
     def update(index):
         index = index or _empty_index()
         entry = index["cvs"].get(cv_id)
-        if entry is None:
+        if entry is None or entry["status"] == "deleted":
+            # A deleted entry kept only for a run's sake is not confirmable:
+            # the owner deleted it (D2). Re-uploading it makes it pending again.
+            if cv_id in index.get("replaced", []):
+                raise CvReplaced()
             return None, None
         entry["status"] = "confirmed"
         index["current_id"] = cv_id
@@ -292,18 +382,79 @@ def confirm(owner: str, cv_id: str) -> dict | None:
     return _public_summary(entry) if entry else None
 
 
-def delete(owner: str, cv_id: str) -> bool:
-    """Remove a pending upload or a CV no run references (the latter check is
-    not built yet - see backend/bugs.md item 2's note on this)."""
+def is_older(owner: str, cv_id: str) -> bool:
+    """Is this one of the CVs `older_summaries` lists: replaced, not in use again?"""
+    return any(cv["id"] == cv_id for cv in older_summaries(owner))
+
+
+def was_replaced(owner: str, cv_id: str) -> bool:
+    """Was this an unconfirmed upload of the owner's that a newer one replaced?"""
+    index = read_json(_index_path(owner), default=None) or {}
+    return cv_id in index.get("replaced", [])
+
+
+def holds(owner: str, cv_id: str) -> bool:
+    """Is this CV id in the owner's own index?"""
+    index = read_json(_index_path(owner), default=None) or {}
+    return cv_id in (index.get("cvs") or {})
+
+
+def delete(owner: str, cv_id: str, in_use: frozenset[str] | set[str] = frozenset(),
+           pending_only: bool = False) -> bool:
+    """Delete one of the owner's CVs. False if it is not in their index.
+
+    `in_use` is the set of CV ids a run of this owner still references (an
+    in-flight run, or a saved run log; the caller computes it under the
+    owner's run lock, `registry.cv_ids_in_use`). frontend/design.md: "A CV
+    referenced by a run log is not deleted while that log exists. Deleting
+    the current CV only clears the pointer." So (D2, DEC-253). Since DEC-401
+    that rule is only for `pending_only`: a real delete first erases the CV's
+    text from its finished runs (`runs/erase.py`), then passes no `in_use`.
+      - the current pointer is cleared either way;
+      - not in use: the entry and its file go;
+      - in use: the entry is marked "deleted" and the file stays. Hidden from
+        `current_summary`/`resolve_path`, refused by `confirm`; a re-upload of
+        the same bytes brings it back as pending.
+    Deleting an entry already marked "deleted" answers True (already gone).
+
+    `pending_only` (Frontend Round 60, DEC-290): delete only while the entry
+    is still "pending". A confirmed (or already deleted) entry is left as it
+    is and the answer is True, so an upload abandoned in one tab cannot remove
+    the CV another tab confirmed. The check and the delete run under the
+    index lock, so a confirm cannot land between them.
+    """
 
     def update(index):
         index = index or _empty_index()
-        entry = index["cvs"].pop(cv_id, None)
+        entry = index["cvs"].get(cv_id)
         if entry is None:
             return None, False
-        _delete_file(owner, entry)
+        if pending_only and entry["status"] != "pending":
+            return None, True
         if index.get("current_id") == cv_id:
             index["current_id"] = None
+        if cv_id in in_use:
+            entry["status"] = "deleted"
+        else:
+            index["cvs"].pop(cv_id)
+            _delete_file(owner, entry)
         return index, True
 
+    if not pending_only:
+        # Whole-PDF copies left by a server killed mid-upload (`ingest_upload`).
+        # By age: an upload in progress does not hold the caller's lock.
+        for stray in _cv_dir(owner).glob(".tmp-*.pdf"):
+            try:
+                if time.time() - stray.stat().st_mtime > _STRAY_SECONDS:
+                    stray.unlink()
+            except FileNotFoundError:
+                pass
     return update_json(_index_path(owner), update, default=_empty_index())
+
+
+def delete_all(owner: str) -> None:
+    """Delete this owner's whole folder, for a deleted account (DEC-402)."""
+    folder = _cv_dir(owner).parent
+    with lock_for(_index_path(owner)):
+        if folder.is_dir():
+            shutil.rmtree(folder)

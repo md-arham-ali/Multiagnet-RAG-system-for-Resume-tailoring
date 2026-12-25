@@ -122,6 +122,14 @@ def run(app, cfg: dict, thread_id: str, resume: bool, auto_approve: bool) -> dic
             f"  Start it with:  --thread {thread_id}   (drop --resume)\n"
             f"  Known threads:  {', '.join(dict.fromkeys(known)) or '(none yet)'}"
         )
+    if not resume and app.get_state(cfg).created_at is not None:
+        # gate_feedback only ever appends, so the old run's approvals would still be there
+        # at revision 0: no gate would open, and the new CV would be saved as approved.
+        raise SystemExit(
+            f"A run named {thread_id!r} already exists.\n"
+            f"  Continue it:    --thread {thread_id} --resume\n"
+            f"  Start fresh:    pick another --thread name"
+        )
 
     payload = None if resume else GraphState(run_id=thread_id, job_description=SAMPLE_JD, cv_path=SAMPLE_CV)
     result = app.invoke(payload, config=cfg)

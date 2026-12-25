@@ -1,7 +1,7 @@
 """
 Profile identity: the account, not the credential.
 
-`profiles.json`  [{profile_id, identifier_norm, display, created}]
+`accounts.db` table `profiles`  (profile_id, identifier_norm, display, created)
 
 An account is keyed on `profile_id`, a fresh `"p-<8hex>"` minted at creation -
 never derived from the identifier text itself. Two reasons: Chroma's naming
@@ -16,26 +16,23 @@ let a confusable spelling take over an existing one (October scoping §5 item
 that user's whole account the moment a route resolves by identifier instead of
 by profile_id).
 
-Deliberately a flat JSON file via `backend/jsonstore`, matching
-`backend/auth/store.py`'s existing `requests.json`/`tokens.json` pattern,
-*not* the `profiles.db` SQLite store Stage 0 §13.1 eventually wants. This
-module's contract (`profile_for` / `get_or_create_profile` returning a stable
-`profile_id` string) is what the rest of the backend calls; swapping the
-storage underneath later is this module's own business.
+Storage: the `profiles` table of `accounts.db` (`backend/auth/db.py`), since
+batch B1 of `backend/user_admin_batches.md`. It was a flat `profiles.json`;
+the contract (`profile_for` / `get_or_create_profile` returning a stable
+`profile_id` string) did not change with it, which is what this docstring
+promised when the JSON file was chosen. `identifier_norm` is UNIQUE in the
+table, so two concurrent approvals of one name can no longer both insert:
+the second sees the first's row inside its own `BEGIN IMMEDIATE`.
 """
 
 from __future__ import annotations
 
-import threading
+import sqlite3
 import unicodedata
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 
-import config
-from backend.jsonstore import read_records, write_json
-
-_LOCK = threading.RLock()
+from backend.auth import db
 
 # Rejected at normalisation so none of these can ever be queued as a request,
 # let alone approved: they would be confusable with the synthesised admin
@@ -47,10 +44,6 @@ MAX_IDENTIFIER = 64
 
 class ProfileError(Exception):
     """A rejected profile operation. Routes translate this into an HTTP status."""
-
-
-def _profiles_path() -> Path:
-    return config.KB_AUTH_DIR / "profiles.json"
 
 
 def normalise_identifier(identifier: str) -> str:
@@ -73,8 +66,19 @@ def normalise_identifier(identifier: str) -> str:
     return text
 
 
-def _find(profiles: list[dict], identifier_norm: str) -> dict | None:
-    return next((p for p in profiles if p["identifier_norm"] == identifier_norm), None)
+_COLUMNS = "profile_id, identifier_norm, display, created"
+
+
+def _find(conn: sqlite3.Connection, identifier_norm: str) -> dict | None:
+    row = conn.execute(f"SELECT {_COLUMNS} FROM profiles WHERE identifier_norm = ?",
+                       (identifier_norm,)).fetchone()
+    return dict(row) if row else None
+
+
+def _insert(conn: sqlite3.Connection, record: dict) -> None:
+    conn.execute(f"INSERT INTO profiles ({_COLUMNS}) VALUES (?, ?, ?, ?)",
+                 (record["profile_id"], record["identifier_norm"], record["display"],
+                  record["created"]))
 
 
 def profile_for(identifier: str) -> str | None:
@@ -85,7 +89,8 @@ def profile_for(identifier: str) -> str | None:
     which is the point of it.
     """
     identifier_norm = normalise_identifier(identifier)
-    match = _find(read_records(_profiles_path()), identifier_norm)
+    with db.reading() as conn:
+        match = _find(conn, identifier_norm)
     return match["profile_id"] if match else None
 
 
@@ -98,9 +103,21 @@ def display_for(profile_id: str) -> str | None:
     is one of the handful of server-generated `p-<8hex>` strings this module
     itself minted — never a raw path fragment an admin typed into the URL.
     """
-    match = next((p for p in read_records(_profiles_path())
-                  if p["profile_id"] == profile_id), None)
-    return match["display"] if match else None
+    with db.reading() as conn:
+        row = conn.execute("SELECT display FROM profiles WHERE profile_id = ?",
+                           (profile_id,)).fetchone()
+    return row["display"] if row else None
+
+
+def key_for(profile_id: str) -> str | None:
+    """The account's uniqueness key (`identifier_norm`), or None if no such
+    account. B5: a password signs in by typed name, which can only ever reach
+    a key `normalise_identifier` produces, so a system key (holds ':') cannot
+    be given a password - there would be no name to sign in with."""
+    with db.reading() as conn:
+        row = conn.execute("SELECT identifier_norm FROM profiles WHERE profile_id = ?",
+                           (profile_id,)).fetchone()
+    return row["identifier_norm"] if row else None
 
 
 def _new_record(identifier: str, identifier_norm: str) -> dict:
@@ -120,13 +137,11 @@ def create_profile(identifier: str) -> str:
     typed name (approval) use this, not get_or_create_profile.
     """
     identifier_norm = normalise_identifier(identifier)
-    with _LOCK:
-        profiles = read_records(_profiles_path())
-        if _find(profiles, identifier_norm) is not None:
+    with db.transaction() as conn:
+        if _find(conn, identifier_norm) is not None:
             raise ProfileError("An account already exists for that name.")
         record = _new_record(identifier, identifier_norm)
-        profiles.append(record)
-        write_json(_profiles_path(), profiles)
+        _insert(conn, record)
         return record["profile_id"]
 
 
@@ -141,14 +156,12 @@ def get_or_create_profile(identifier: str) -> str:
     that collides with an existing account is refused rather than merged.
     """
     identifier_norm = normalise_identifier(identifier)
-    with _LOCK:
-        profiles = read_records(_profiles_path())
-        match = _find(profiles, identifier_norm)
+    with db.transaction() as conn:
+        match = _find(conn, identifier_norm)
         if match is not None:
             return match["profile_id"]
         record = _new_record(identifier, identifier_norm)
-        profiles.append(record)
-        write_json(_profiles_path(), profiles)
+        _insert(conn, record)
         return record["profile_id"]
 
 
@@ -169,14 +182,22 @@ def get_or_create_system_profile(key: str, display: str = "") -> str:
     """
     if ":" not in key:
         raise ProfileError("A system profile key must contain ':'.")
-    with _LOCK:
-        profiles = read_records(_profiles_path())
-        match = _find(profiles, key)
+    with db.transaction() as conn:
+        match = _find(conn, key)
         if match is not None:
             return match["profile_id"]
         # _new_record, not a second record shape of its own: one place builds
         # a profile row, so the two can't drift apart.
         record = _new_record(display or key, key)
-        profiles.append(record)
-        write_json(_profiles_path(), profiles)
+        _insert(conn, record)
         return record["profile_id"]
+
+
+def list_profiles() -> list[dict]:
+    """Every account, oldest first: `{profile_id, display, created}`. No
+    `identifier_norm` (the folded uniqueness key adds nothing for a reader).
+    For the admin CLI's `accounts` command (B4, A28)."""
+    with db.reading() as conn:
+        rows = conn.execute("SELECT profile_id, display, created FROM profiles "
+                            "ORDER BY created, profile_id")
+        return [dict(r) for r in rows]

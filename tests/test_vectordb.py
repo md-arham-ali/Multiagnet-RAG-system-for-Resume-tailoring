@@ -37,7 +37,9 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 import config
+from backend import logplane
 from backend.routes import kb as kb_routes
+from backend.routes import profile as profile_routes
 from learning import profile_store
 from learning import store as learning_store
 from state.state import ProfileBlock, SectionType
@@ -586,8 +588,13 @@ def test_hybrid_hands_the_reranker_the_merged_set_once(store):
 # backend/routes/kb.py - /api/search and the KB browser, called as functions
 # =============================================================================
 @pytest.fixture
-def search_store(store, monkeypatch):
+def search_store(store, monkeypatch, tmp_path):
     monkeypatch.setattr(kb_routes, "get_vector_store", lambda: store)
+    # An admin search writes an audit line and reads the entries file (DEC-400).
+    monkeypatch.setattr(config, "KB_AUTH_DIR", tmp_path / "auth")
+    monkeypatch.setattr(logplane, "LOG_DIR", tmp_path / "logplane")
+    for module in (profile_routes, kb_routes):       # kb.py imports the name itself
+        monkeypatch.setattr(module, "MANUAL_ENTRIES", tmp_path / "manual_entries.json")
     return store
 
 
@@ -835,8 +842,6 @@ def test_build_profile_and_cv_sections_write_only_types_ingest_knows():
     assert set(SECTION_TO_KB_TYPE) == set(SectionType)                     # every CV section is mapped, maybe to None
 
 
-@pytest.mark.xfail(strict=True, reason="bugs_audit_fixed.md #64: education and extracurricular are indexed "
-                                       "but no Profile quota retrieves them")
 def test_every_indexed_profile_type_is_retrievable_by_the_profile_agent():
     quota_types = {t for types, _ in _profile_quotas() for t in types}
     for writer, types in _profile_writers().items():
@@ -933,7 +938,7 @@ def test_agent_prompt_files_one_per_agent_with_unique_prefixed_ids():
 
 def test_every_tracked_kb_json_file_parses():
     for path in config.KB_DIR.rglob("*.json"):
-        if {"chroma", "auth", "input"} & set(path.relative_to(config.KB_DIR).parts):
+        if {"chroma", "auth", "input", "accounts"} & set(path.relative_to(config.KB_DIR).parts):
             continue                                                       # runtime / private, not fixtures
         json.loads(path.read_text(encoding="utf-8"))
 
@@ -1897,7 +1902,6 @@ def test_query_for_builds_the_search_text_each_kind_needs(node, kb_type, query):
     assert cv_match.Matcher.query_for(node, kb_type) == query
 
 
-@pytest.mark.xfail(strict=True, reason="bugs_audit_fixed.md #50 → Data Storage role file §7 M4: skills are queried with their parenthetical")
 def test_a_skill_is_queried_by_its_name_alone():
     """Catches 'Skill: Python (Pandas, NumPy, ...)' reranking poorly against the Python record."""
     node = _cvn("i", NodeKind.ITEM, SectionType.SKILLS, "Python (Pandas, NumPy)")
@@ -2000,7 +2004,8 @@ def matcher(store):
             if rs:
                 store.add(col, [r[0] for r in rs], [r[1] for r in rs], [r[2] for r in rs])
         prof = cv_match.VectorTable.load(store._collection(cv_match.PROFILE_COLLECTION))
-        bul = cv_match.VectorTable.load(store._collection(cv_match.BULLET_COLLECTION))
+        bul = (cv_match.VectorTable.load(store._collection(cv_match.BULLET_COLLECTION)) if bullets
+               else cv_match.VectorTable([], [], [], np.zeros((0, 0), np.float32)))     # never created when empty
         return cv_match.Matcher(store.embedder, rr, prof, bul, cv_match.EmbeddedRetriever(store, rr, prof),
                                 cv_match.EmbeddedRetriever(store, rr, bul), k=cv_match.K_CANDIDATES)
     return make
@@ -2118,7 +2123,6 @@ def test_the_matcher_output_is_plain_data_and_written_as_given(matcher, tmp_path
     assert CVTree.model_validate_json(tree_file.read_text(encoding="utf-8")) == tree
 
 
-@pytest.mark.xfail(strict=True, reason="bugs_audit_fixed.md #50 → Data Storage role file §7 S1: the match outputs are not written atomically")
 def test_an_interrupted_output_write_never_leaves_a_torn_file(matcher, tmp_path, monkeypatch):
     """Catches a half-written links.json that the next reader silently mis-parses."""
     m = matcher()
@@ -2139,7 +2143,6 @@ def test_an_interrupted_output_write_never_leaves_a_torn_file(matcher, tmp_path,
         json.loads(path.read_text(encoding="utf-8"))
 
 
-@pytest.mark.xfail(strict=True, reason="bugs_audit_fixed.md #50 → Data Storage role file §7 M3: a same-title achievement tie is settled by id order")
 def test_an_achievement_tie_goes_to_the_record_with_the_cvs_date(matcher, monkeypatch, tmp_path):
     """Catches "2nd place DeFi Challenge (Nov 2024)" linked to the 2017 record because its id sorts first."""
     monkeypatch.setattr(config, "KB_DIR", _write_kb(tmp_path / "kb", {"profile/achievements.json": [
@@ -2157,7 +2160,125 @@ def test_an_achievement_tie_goes_to_the_record_with_the_cvs_date(matcher, monkey
     assert m.links["achievements.i0"].source_ids[0] == "achievement:ach_041"
 
 
-@pytest.mark.xfail(strict=True, reason="bugs_audit_fixed.md #50 → Data Storage role file §7 S2: the bullet index rebuilds only on a count change")
+# --- item limits, and the date that settles an achievement tie (DEC-712, DEC-713) ---------------
+def _one_line_cv(stype: SectionType, text: str) -> CVTree:
+    """A CV whose only line to match is the item "line"."""
+    return CVTree(source_file="cv.pdf", root=CVNode(node_id="cv", kind=NodeKind.CV, section_type=SectionType.OTHER,
+                  depth=0, children=[_cvn("section", NodeKind.SECTION, stype, title=stype.value, children=[
+                      _cvn("line", NodeKind.ITEM, stype, text)])]))
+
+
+@pytest.mark.parametrize("score, status", [
+    (0.88, MatchStatus.MATCHED), (0.8799, MatchStatus.PARTIAL),
+    (0.50, MatchStatus.PARTIAL), (0.4999, MatchStatus.UNMATCHED)])
+def test_an_item_matches_from_088_and_is_partial_from_050(matcher, score, status):
+    """Catches a course found only as another course's topic graded matched again (DEC-712)."""
+    m = matcher(rows=[("coursework:c1", "Course: Statistics at TU. Topics: databases.",
+                       {"type": "coursework", "source_id": "c1", "course": "Statistics"})], bullets=[])
+    m.reranker.score = lambda query, documents: [score] * len(documents)
+    m.run(_one_line_cv(SectionType.COURSEWORK, "Databases"))
+    link = m.links["line"]
+    assert (link.status, link.score) == (status, score)
+    assert link.source_ids == ([] if status is MatchStatus.UNMATCHED else ["coursework:c1"])
+
+
+@pytest.mark.parametrize("kind", [NodeKind.ENTRY, NodeKind.BULLET], ids=lambda k: k.value)
+def test_the_item_limits_do_not_apply_to_entries_and_bullets(kind):
+    """Catches the stricter item limits spreading to lines they were not measured on (DEC-712)."""
+    grades = [cv_match.status_for(kind, _cand(rerank=s)) for s in (0.50, 0.4999, 0.20, 0.1999)]
+    assert grades == [MatchStatus.MATCHED, MatchStatus.PARTIAL, MatchStatus.PARTIAL, MatchStatus.UNMATCHED]
+
+
+@pytest.mark.parametrize("text, date", [
+    ("2nd place, Nov 5, 2024", (2024, 11)),
+    ("2nd place (November 2024)", (2024, 11)),
+    ("Mar-2025", (2025, 3)),
+    ("2024/11", (2024, 11)),
+    ("2024-11", (2024, 11)),
+    ("11/2024", (2024, 11)),
+    ("Nov 2024, top 1% of 2000", (2024, 11)),
+    ("Winner 2024", (2024, None)),
+    ("Top 500 of 12000 teams", None),
+    ("", None),
+])
+def test_last_date_reads_the_date_formats_a_cv_uses(text, date):
+    """Catches a format read as no date, or a plain number read as the year (DEC-713)."""
+    assert cv_match.last_date(text) == date
+
+
+_SEED_DATES = json.dumps([{"achievement_id": "ach_033", "date": "2017-05"},
+                          {"achievement_id": "ach_041", "date": "2024-11"}]).encode()
+
+
+@pytest.fixture
+def award(matcher, monkeypatch, tmp_path):
+    """award(line, ...) -> (link, reason): the CV line matched against two records that rerank alike.
+
+    ach_033 sorts first by id. `scores` = the rerank of each record, `file` = the bytes of
+    achievements.json (None = no file), `second` = another second record: (id, text, metadata)."""
+    def match(line, scores=(0.9, 0.9), file=_SEED_DATES, second=None):
+        path = tmp_path / "kb" / "profile" / "achievements.json"
+        path.parent.mkdir(parents=True)
+        if file is not None:
+            path.write_bytes(file)
+        monkeypatch.setattr(config, "KB_DIR", tmp_path / "kb")
+        title = "Achievement: 2nd place DeFi Challenge (hackathon)."
+        rows = [("achievement:ach_033", f"{title} Early one.", {"type": "achievement", "source_id": "ach_033"}),
+                second or ("achievement:ach_041", f"{title} Late one.", {"type": "achievement", "source_id": "ach_041"})]
+        score_of = {row[1]: score for row, score in zip(rows, scores)}
+        m = matcher(rows=rows, bullets=[])
+        m.reranker.score = lambda query, documents: [score_of[d] for d in documents]
+        m.run(_one_line_cv(SectionType.ACHIEVEMENTS, line))
+        return m.links["line"], m.details["line"]["reason"]
+    return match
+
+
+@pytest.mark.parametrize("when, first", [
+    (", Nov 5, 2024", "ach_041"), (" 2024/11", "ach_041"), (" 2024", "ach_041"),
+    (" (May 2017)", "ach_033"),
+    ("", "ach_033"),                                                   # no date
+    (" (Oct 2024)", "ach_033"), (" (Nov 2019)", "ach_033"),            # a date neither record has
+])
+def test_only_a_date_that_agrees_changes_the_order_of_a_tie(award, when, first):
+    """Catches a tie settled by a wrong month or by no date at all (DEC-713)."""
+    link, reason = award("2nd place DeFi Challenge" + when)
+    assert sorted(link.source_ids) == ["achievement:ach_033", "achievement:ach_041"]
+    assert link.source_ids[0] == f"achievement:{first}"
+    assert reason.startswith("tie settled by the date" if first == "ach_041" else "top rerank")
+
+
+@pytest.mark.parametrize("file", [
+    _SEED_DATES[:-12], b"\xff\xfe", b"", b'["x", {"achievement_id": "ach_041", "date": null}]', None,
+], ids=["cut-off", "not-text", "empty", "odd-rows", "missing"])
+def test_a_damaged_achievements_file_never_stops_the_match(award, file):
+    """Catches a tie-breaker failing the whole run (DEC-713). The line has a date, so the file is read."""
+    link, _ = award("2nd place DeFi Challenge (Nov 2024)", file=file)
+    assert link.status is MatchStatus.MATCHED and link.source_ids[0] == "achievement:ach_033"
+
+
+@pytest.mark.parametrize("second_score, first", [(0.87, "ach_041"), (0.8699, "ach_033")], ids=["tied", "too-far"])
+def test_a_date_switch_never_lowers_the_status(award, second_score, first):
+    """Catches a matched award turned partial by the tie-break, or a weaker record winning by date alone."""
+    assert cv_match.status_for(NodeKind.ITEM, _cand(rerank=second_score)) is MatchStatus.PARTIAL
+    link, _ = award("2nd place DeFi Challenge (Nov 2024)", scores=(0.89, second_score))
+    assert (link.status, link.source_ids[0]) == (MatchStatus.MATCHED, f"achievement:{first}")
+
+
+def test_a_date_never_picks_a_different_award(award):
+    """Catches any award of the same month taking the line: a tie needs the same title (DEC-713)."""
+    chess = ("achievement:ach_041", "Achievement: Chess Open finalist (sport).", {"type": "achievement"})
+    link, _ = award("2nd place DeFi Challenge (Nov 2024)", second=chess)
+    assert link.source_ids[0] == "achievement:ach_033"
+
+
+def test_a_build_profile_award_is_dated_by_its_own_text(award):
+    """Catches a user's own award losing the tie because achievements.json does not list it (DEC-713)."""
+    record = {"title": "2nd place DeFi Challenge", "date": "Nov 2024"}
+    _, _, text, meta = ingest._manual_row({"id": "mine", "section": "achievements", "record": record})
+    link, _ = award("2nd place DeFi Challenge (Nov 2024)", second=("achievement:mine", text, meta))
+    assert link.source_ids[0] == "achievement:mine"
+
+
 def test_an_edited_bullet_is_matched_against_its_new_text(store, monkeypatch, tmp_path):
     """Catches a stale sandbox bullet index: same number of bullets, different text, never re-embedded."""
     def kb(one_line):
@@ -2187,6 +2308,23 @@ def test_the_bullet_index_is_built_once_and_rebuilt_when_its_size_changes(store,
     assert emb.calls == calls                                           # nothing changed, nothing embedded
     kb("one", "two", "three")
     assert sorted(cv_match.build_bullet_index(store, {"project:p1"}, rebuild=False).docs) == ["one", "three", "two"]
+
+
+@pytest.mark.parametrize("built_before", [False, True], ids=["never-built", "bullets-removed"])
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_a_profile_without_bullets_gives_an_empty_table(store, monkeypatch, tmp_path, built_before, rebuild):
+    """Catches a read of a collection that is never created, or removed bullets staying searchable (DEC-708)."""
+    def kb(*bullets):
+        return _write_kb(tmp_path / "kb", {"profile/projects.json": [
+            {"project_id": "p1", "resume_material": {"full_bullet_points": list(bullets)}}]})
+
+    monkeypatch.setattr(config, "KB_DIR", kb("one"))
+    if built_before:
+        assert cv_match.build_bullet_index(store, {"project:p1"}, rebuild=False).docs == ["one"]
+    kb()
+    table = cv_match.build_bullet_index(store, {"project:p1"}, rebuild=rebuild)
+    assert (table.ids, table.docs, table.metas) == ([], [], []) and list(table.rows("project")) == []
+    assert cv_match.BULLET_COLLECTION not in _names(store)
 
 
 # --- the matcher's loader: refuses an unusable index before loading the reranker --------------
@@ -2242,6 +2380,18 @@ def test_the_loader_returns_the_matchers_parts_over_the_built_index(loader_env):
     assert bullets.ids == ["project:p1#b0"]
     assert profile_retr.table is profile and bullet_retr.table is bullets
     cv_match.Matcher(*parts, k=cv_match.K_CANDIDATES)                  # the order cv_link relies on
+
+
+def test_a_cv_is_matched_when_no_record_has_a_bullet(loader_env):
+    """Catches every run failing on a profile without CV bullets (DEC-708)."""
+    _write_kb(config.KB_DIR, {"profile/projects.json": [{"project_id": "p1"}]})
+    loader_env.index()
+    parts = cv_match.load_matcher_parts(index_dir=loader_env.sandbox)
+    assert parts[3].ids == []
+    m = cv_match.Matcher(*parts, k=cv_match.K_CANDIDATES)
+    m.run(_matcher_tree())
+    link = m.links["projects.0.b0"]                                    # still linked, through its entry's record
+    assert link.source_ids[0] == "project:p1" and m.details["projects.0.b0"]["via"] == "record"
 
 
 # --- opt-in: real models, retrieval quality on the real KB -------------------------------------
@@ -2309,3 +2459,628 @@ def test_real_the_sample_cv_links_every_line_to_the_right_record(tmp_path, monke
             assert link.source_ids and link.source_ids[0] == entry_pick, node.node_id
         else:
             assert link.status is not MatchStatus.UNMATCHED, node.node_id
+
+
+# =============================================================================
+# KB + Semantic Search + RAG, 2026-12-24 and 12-25: DEC-800 to DEC-808
+# =============================================================================
+# A rebuild against entries that change meanwhile (#145), text erased from Chroma's
+# file (#151), account scope in the matcher, the lookup and the search (#132, #153),
+# the bullet index's model (#44 c), education keys (#83), nulls and Ctrl-C (#153).
+import shutil
+import sqlite3
+import uuid
+
+from vectordb import build_vectordb
+from vectordb import erase as erase_file      # its functions only, on throwaway files; the app runs it as a process
+from vectordb.store import BACKUP_SUFFIX, EraseFailed
+
+
+class HookEmbedder(FakeEmbedder):
+    """Calls `hook(texts)` before every embed: where a test changes the world mid-build."""
+
+    def __init__(self, hook=None):
+        self.hook = hook
+
+    def embed(self, texts):
+        if self.hook:
+            self.hook(texts)
+        return super().embed(texts)
+
+
+def _gap(id_, content, owner="me"):
+    return {"id": id_, "owner": owner, "section": "gap_answers", "record": {"requirement": "SQL", "content": content}}
+
+
+def _write_entries(kb: Path, entries) -> Path:
+    path = kb / ingest.MANUAL_FILE
+    path.write_text(json.dumps(entries), encoding="utf-8")
+    return path
+
+
+def _docs(store, collection: str = "profile") -> dict[str, str]:
+    res = store._collection(collection).get()
+    return dict(zip(res["ids"], res["documents"]))
+
+
+def _during_the_build(action):
+    """Runs `action` once, when the first fixture is embedded: the entries file has been read by then."""
+    done = []
+
+    def hook(texts):
+        if not done and any("Aave" in t for t in texts):
+            done.append(1)
+            action()
+    return hook
+
+
+# --- a rebuild against a changing entries file (DEC-800) ----------------------------------------
+def test_a_rebuild_follows_entries_changed_while_it_ran(store, tmp_path):
+    """Catches a deleted answer searchable again, or an edited one back to its old text (#145)."""
+    kb = _mini_kb(tmp_path / "kb")
+    _write_entries(kb, [_gap("keep", "kept text"), _gap("gone", "deleted text"), _gap("edit", "old text"),
+                        _gap("empty", "emptied text")])
+    store.embedder = HookEmbedder(_during_the_build(lambda: _write_entries(kb, [
+        _gap("keep", "kept text"), _gap("edit", "new text"), _gap("empty", ""), _gap("added", "added text")])))
+    counts = ingest.build(store, kb_dir=kb)
+    answers = {id_: doc for id_, doc in _docs(store).items() if id_.startswith("gap_answer:")}
+    assert answers == {"gap_answer:keep": "kept text", "gap_answer:edit": "new text", "gap_answer:added": "added text"}
+    assert counts["gap_answer"] == 3 and counts["project"] == 2
+
+
+def test_a_rebuild_with_nothing_changed_embeds_every_record_once(store, tmp_path):
+    """Catches the check after a build embedding all the entries a second time."""
+    kb = _mini_kb(tmp_path / "kb")
+    _write_entries(kb, [_gap("a", "one"), {"id": "b", "owner": "me", "section": "skills", "record": {"name": "Rust"}}])
+    embedded = []
+    store.embedder = HookEmbedder(embedded.extend)
+    counts = ingest.build(store, kb_dir=kb)
+    assert (counts["gap_answer"], counts["build_profile"]) == (1, 1)
+    assert len(embedded) == sum(counts.values()) == sum(store.count(c) for c in ingest.COLLECTIONS)
+
+
+def test_a_missing_entries_file_never_deletes_what_users_wrote(store, tmp_path):
+    """Catches a lost file read as "every entry was deleted": the index may hold the only copy."""
+    kb = _mini_kb(tmp_path / "kb")
+    path = _write_entries(kb, [_gap("a", "the only copy")])
+    store.embedder = HookEmbedder(_during_the_build(path.unlink))
+    with pytest.raises(RuntimeError, match="the new index is live.*is missing"):
+        ingest.build(store, kb_dir=kb)
+    assert _docs(store)["gap_answer:a"] == "the only copy"
+
+
+def test_a_malformed_entry_does_not_keep_a_deleted_one_searchable(store, tmp_path):
+    """Catches one bad row stopping the clean-up before the deletes were applied."""
+    kb = _mini_kb(tmp_path / "kb")
+    _write_entries(kb, [_gap("gone", "deleted text")])
+    bad = {"id": "bad", "section": "gap_answers", "record": "not an object"}
+    store.embedder = HookEmbedder(_during_the_build(lambda: _write_entries(kb, [bad])))
+    with pytest.raises(RuntimeError, match="'bad' could not be indexed"):
+        ingest.build(store, kb_dir=kb)
+    assert "gap_answer:gone" not in _docs(store)
+
+
+def test_an_entries_file_that_never_settles_stops_the_build_with_an_error(store, tmp_path):
+    """Catches an endless loop, or success reported for an index that does not match the file."""
+    kb = _mini_kb(tmp_path / "kb")
+    _write_entries(kb, [_gap("a", "version 0")])
+    version = itertools.count(1)
+    store.embedder = HookEmbedder(lambda texts: _write_entries(kb, [_gap("a", f"version {next(version)}")]))
+    with pytest.raises(RuntimeError, match=f"still changing after {ingest.SYNC_PASSES} passes"):
+        ingest.build(store, kb_dir=kb)
+
+
+def test_a_failed_erase_is_reported_but_does_not_fail_the_build(store, tmp_path, monkeypatch):
+    """Catches a good index refused, or the failure passing in silence (DEC-801)."""
+    said = []
+
+    def fails():
+        raise EraseFailed("locked")
+
+    monkeypatch.setattr(store, "erase_deleted", fails)
+    monkeypatch.setattr(ingest, "log", SimpleNamespace(exception=lambda msg, *a: said.append(msg)))
+    assert ingest.build(store, kb_dir=_mini_kb(tmp_path / "kb"))["project"] == 2
+    assert len(said) == 1 and "old text is still in its file" in said[0]
+
+
+def test_the_three_marks_of_a_user_written_record_agree(store, tmp_path):
+    """Catches ingest, the profile store and the KB browser disagreeing on whose record it is."""
+    kb = _mini_kb(tmp_path / "kb")
+    _write_entries(kb, [_gap("a", "one"), {"id": "b", "owner": "me", "section": "skills", "record": {"name": "Rust"}}])
+    ingest.build(store, kb_dir=kb)
+    live = ingest._live_manual(store)
+    assert set(live) == {"gap_answer:a", "skill:b"}
+    res = store._collection("profile").get()
+    for id_, meta in zip(res["ids"], res["metadatas"]):
+        assert (id_ in live) == profile_store.is_user_written(meta) == kb_routes._is_manual(meta), id_
+
+
+# --- text erased from Chroma's file (DEC-801, DEC-803) -------------------------------------------
+_SECRET = "zebrafish salary note"
+
+_REOPEN = """
+import json, sys, chromadb
+col = chromadb.PersistentClient(path=sys.argv[1]).get_collection("profile", embedding_function=None)
+old, new = json.loads(sys.argv[2])
+near = lambda vec: col.query(query_embeddings=[vec], n_results=1)["ids"][0]
+out = {"ids": sorted(col.get()["ids"]), "vector": near(old),
+       "text": col.get(where_document={"$contains": "pandas"})["ids"]}
+col.upsert(ids=["new"], embeddings=[new], documents=["rust compiler"], metadatas=[{"type": "x"}])
+out["added"] = near(new)
+print(json.dumps(out))
+"""
+
+
+def _fresh_python(folder: Path) -> dict:
+    """What a process that has never seen the index finds in it, and whether a new write lands."""
+    vectors = FakeEmbedder().embed(["python pandas", "rust compiler"])
+    done = subprocess.run([sys.executable, "-c", _REOPEN, str(folder), json.dumps(vectors)], capture_output=True,
+                          text=True, timeout=120, env={**os.environ, "ANONYMIZED_TELEMETRY": "False"})
+    assert done.returncode == 0, done.stderr[-2000:]
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.parametrize("how", ["deleted", "overwritten"])
+def test_erased_text_is_in_no_byte_of_the_file_and_the_rest_still_works(disk_index, how):
+    """Catches deleted text readable on disk, or an erase that costs the other records their vectors (#151)."""
+    disk_index.add("profile", ["s1", "s2"], ["python pandas", _SECRET], _x(2))
+    if how == "deleted":
+        disk_index.delete("profile", ["s2"])
+        left = ["s1"]
+    else:
+        disk_index.add("profile", ["s2"], ["graphic design"], _x(1))
+        left = ["s1", "s2"]
+    file = Path(disk_index.path) / "chroma.sqlite3"
+    assert _SECRET.encode() in file.read_bytes()              # the bug: without the erase it stays
+    assert disk_index.erase_deleted() == 1
+    assert _SECRET.encode() not in file.read_bytes()
+    assert disk_index.erase_deleted() == 0                    # again: nothing left, nothing broken
+    assert _fresh_python(Path(disk_index.path)) == {"ids": left, "vector": ["s1"], "text": ["s1"], "added": ["new"]}
+
+
+def test_a_rebuild_takes_a_removed_entrys_text_off_the_disk(disk_index, tmp_path):
+    """Catches the replaced collection's text staying in the file after the build that dropped it (#151)."""
+    kb = _mini_kb(tmp_path / "kb")
+    _write_entries(kb, [_gap("keep", "kept text"), _gap("gone", _SECRET)])
+    ingest.build(disk_index, kb_dir=kb)
+    file = Path(disk_index.path) / "chroma.sqlite3"
+    assert _SECRET.encode() in file.read_bytes()
+    _write_entries(kb, [_gap("keep", "kept text")])
+    ingest.build(disk_index, kb_dir=kb)
+    assert _SECRET.encode() not in file.read_bytes()
+    assert _docs(disk_index)["gap_answer:keep"] == "kept text"
+
+
+def test_an_erase_in_memory_does_nothing(store):
+    store.add("profile", ["a"], ["text"], _x(1))
+    assert store.erase_deleted() == 0 and store.count("profile") == 1
+
+
+def test_an_erase_refuses_a_file_it_does_not_know_and_leaves_it_as_it_was(tmp_path):
+    """Catches a chromadb upgrade whose tables mean something else being edited anyway."""
+    file = tmp_path / "chroma.sqlite3"
+    db = sqlite3.connect(file)
+    db.execute("CREATE TABLE embeddings_queue (seq_id INTEGER, payload BLOB)")
+    db.commit()
+    db.close()
+    before = file.read_bytes()
+    with pytest.raises(EraseFailed, match="not laid out"):
+        VectorStore.erase_deleted(SimpleNamespace(path=str(tmp_path)))
+    assert file.read_bytes() == before
+
+
+def test_an_erase_never_creates_an_index(tmp_path):
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(EraseFailed):
+        VectorStore.erase_deleted(SimpleNamespace(path=str(tmp_path / "empty")))
+    assert list((tmp_path / "empty").iterdir()) == []
+
+
+def _queue_db(rows, applied: int) -> sqlite3.Connection:
+    """The four tables the erase reads: one live collection "live", its text side applied up to `applied`."""
+    db = sqlite3.connect(":memory:")
+    db.executescript("CREATE TABLE collections (id); CREATE TABLE segments (id, scope, collection);"
+                     "CREATE TABLE max_seq_id (segment_id, seq_id);"
+                     "CREATE TABLE embeddings_queue (seq_id, topic, id, operation, vector);"
+                     "INSERT INTO collections VALUES ('live');"
+                     "INSERT INTO segments VALUES ('text', 'METADATA', 'live'), ('vec', 'VECTOR', 'live');")
+    db.execute("INSERT INTO max_seq_id VALUES ('text', ?)", (applied,))
+    db.executemany("INSERT INTO embeddings_queue VALUES (?, 'persistent://default/default/' || ?, ?, ?, ?)", rows)
+    return db
+
+
+def test_only_writes_nothing_needs_any_more_leave_the_queue():
+    """Catches the only saved copy of a vector removed with the text it replaced."""
+    update, upsert, delete = 1, erase_file.UPSERT, erase_file.DELETE
+    db = _queue_db([
+        (1, "live", "a", upsert, b"v"),        # replaced by 3
+        (2, "live", "b", upsert, b"v"),        # 5 has no vector and 9 is not applied: still the only copy
+        (3, "live", "a", upsert, b"v"),
+        (4, "live", "d", upsert, b"v"),        # deleted by 6
+        (5, "live", "b", update, None),
+        (6, "live", "d", delete, None),        # a saved index still needs to hear of it
+        (7, "dropped", "a", upsert, b"v"),     # its collection is gone
+        (9, "live", "b", upsert, b"v"),
+    ], applied=8)
+    assert sorted(erase_file._superseded(db)) == [1, 4, 7]
+
+
+def test_only_index_folders_of_dropped_collections_are_removed(tmp_path):
+    """Catches the erase deleting a live index, or anything Chroma did not make (DEC-803)."""
+    live, dead, with_a_note = (str(uuid.uuid4()) for _ in range(3))
+    for name in (live, dead, with_a_note, "backup"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "header.bin").write_bytes(b"x")
+    (tmp_path / with_a_note / "notes.txt").write_text("mine", encoding="utf-8")
+    (tmp_path / ".erase_due").touch()
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE segments (id)")
+    db.execute("INSERT INTO segments VALUES (?)", (live,))
+    erase_file._remove_dead_folders(db, tmp_path)
+    assert {p.name for p in tmp_path.iterdir()} == {live, with_a_note, "backup", ".erase_due"}
+
+
+def test_rebuilds_on_disk_leave_only_live_index_folders_and_a_working_index(disk_index, tmp_path):
+    """Catches index folders piling up with every rebuild, or a rebuilt index that cannot be searched."""
+    kb = _mini_kb(tmp_path / "kb")
+    for _ in range(3):
+        ingest.build(disk_index, kb_dir=kb)
+    disk_index.erase_deleted()                                # the build only logs a failure; this raises
+    copy = shutil.copy(Path(disk_index.path) / "chroma.sqlite3", tmp_path / "copy.sqlite3")
+    db = sqlite3.connect(copy)
+    live = {row[0] for row in db.execute("SELECT id FROM segments")}
+    db.close()
+    assert {p.name for p in Path(disk_index.path).iterdir() if p.is_dir()} <= live
+    assert disk_index.query("profile", "Aave Risk Monitor", k=1)[0].id == "project:p1"
+
+
+# --- whose records a run may use (DEC-802, DEC-807) ----------------------------------------------
+@pytest.fixture
+def account(tmp_path, monkeypatch):
+    """bind(profile_id, entries): run as that account, with those manual entries on file."""
+    path = tmp_path / "entries" / "manual_entries.json"
+    path.parent.mkdir()
+    monkeypatch.setattr(profile_store, "MANUAL_ENTRIES", path)
+
+    def bind(profile_id, entries):
+        path.write_text(json.dumps(entries), encoding="utf-8")
+        config.set_profile_id(profile_id)
+
+    yield bind
+    config.set_profile_id(None)
+
+
+def test_profile_blocks_skip_what_the_account_may_not_use(disk_index, account):
+    """Catches another account's answer, or a deleted one whose vector survived, reaching the writer's prompt."""
+    ids = ["gap_answer:mine", "gap_answer:theirs", "gap_answer:deleted", "skill:s1"]
+    disk_index.add("profile", ids, ["my text", "their text", "deleted text", "python"],
+                   [{"type": i.split(":")[0]} for i in ids])
+    entries = [_gap("mine", "my text"), _gap("theirs", "their text", owner="other")]
+    account("me", entries)
+    assert [b.source_id for b in lookup.profile_blocks(ids)] == ["gap_answer:mine", "skill:s1"]
+    account(None, entries)                                    # a CLI run has no account: everything, as before
+    assert [b.source_id for b in lookup.profile_blocks(ids)] == ids
+
+
+def test_another_accounts_records_take_no_place_in_the_matcher(loader_env, account, monkeypatch):
+    """Catches a CV line left unmatched because closer records of others filled the search (#132)."""
+    loader_env.index()
+    n = 2 * cv_match.FETCH + 5
+    VectorStore(embedder=FakeEmbedder(), persist_dir=config.VECTORDB_DIR).add(
+        "profile", [f"skill:x{i}" for i in range(n)], ["Skill: SQL"] * n,
+        [{"type": "skill", "source": "build_profile"} for _ in range(n)])
+    entries = [{"id": f"x{i}", "owner": "other", "section": "skills", "record": {"name": "SQL"}} for i in range(n)]
+    account("me", entries)
+    parts = cv_match.load_matcher_parts(index_dir=loader_env.sandbox)
+    assert sorted(parts[2].ids) == sorted(r[0] for r in _PROFILE_ROWS)
+    m = cv_match.Matcher(*parts, k=cv_match.K_CANDIDATES)
+    m.run(_matcher_tree())
+    assert m.links["skills.0.i1"].source_ids[0] == "skill:s2"
+    assert not any(i.startswith("skill:x") for link in m.links.values() for i in link.source_ids)
+
+    embedded = []                                             # the bullets are shared: another account, no new embedding
+    monkeypatch.setattr(parts[0], "embed", lambda texts: embedded.append(texts) or FakeEmbedder().embed(texts))
+    account("other", entries)
+    theirs = cv_match.refresh_matcher_parts(parts)
+    assert len(theirs[2].ids) == len(_PROFILE_ROWS) + n and theirs[3].ids == parts[3].ids
+    assert embedded == []
+
+
+def test_the_matchers_table_search_takes_one_record_type_only(matcher):
+    """Catches a filter the in-memory search would silently ignore, returning every type."""
+    m = matcher()
+    assert m.profile.only(None) is m.profile
+    with pytest.raises(ValueError, match="one record type"):
+        m.profile_retr.semantic("profile", "python", where={"type": {"$in": ["skill", "project"]}})
+
+
+def test_records_a_search_may_not_see_do_not_use_up_its_places(store):
+    """Catches a user's own answer lost behind 20 closer ones of other accounts (#153)."""
+    others = [f"gap_answer:x{i}" for i in range(25)]
+    store.add("profile", others + ["gap_answer:mine"], ["python sql"] * 25 + ["python reporting"],
+              [{"type": "gap_answer"} for _ in range(26)])
+    retr = Retriever(store=store, reranker=UnitReranker())
+    search = lambda **kw: [h.id for h in retr.hybrid("profile", "python sql", k=50, fetch=20,
+                                                     where={"type": "gap_answer"}, **kw)]
+    assert "gap_answer:mine" not in search()                  # the case itself: dropping hits afterwards finds nothing
+    assert search(allowed=lambda id_, meta: id_ == "gap_answer:mine") == ["gap_answer:mine"]
+    assert search(allowed=lambda id_, meta: False) == []
+
+
+def test_a_search_allowed_everything_is_the_plain_search(store):
+    """Catches the account filter changing ranks or scores when it leaves nothing out."""
+    _seed(store)
+    retr, seen = Retriever(store=store), []
+
+    def allowed(id_, meta):
+        seen.append((id_, meta["type"]))
+        return True
+
+    for channel in (retr.semantic, retr.keyword, retr.hybrid):
+        assert channel("kb_test", "python sql", k=4, allowed=allowed) == channel("kb_test", "python sql", k=4)
+    assert set(seen) == {(r[0], r[2]) for r in ROWS}          # asked with the id and the record's own metadata
+
+
+def test_a_query_among_ids_never_leaves_them(store):
+    """Catches an empty id list read as "no limit"."""
+    _seed(store)
+    assert store.query("kb_test", "python", k=5, ids=[]) == []
+    assert {h.id for h in store.query("kb_test", "python", k=5, ids=["p2", "s2"])} == {"p2", "s2"}
+
+
+# --- the CV bullet index in a build (DEC-804) ----------------------------------------------------
+def test_a_bullet_index_of_another_model_is_embedded_again(store, monkeypatch, tmp_path):
+    """Catches CV lines compared with the vectors of the model used before."""
+    monkeypatch.setattr(config, "KB_DIR", _mini_kb(tmp_path / "kb"))
+    cv_match.build_bullet_index(store, {"project:p1"}, rebuild=False)
+    embedded = []
+    store.embedder = HookEmbedder(embedded.extend)
+    store.embedder.model_name = "another"
+    table = cv_match.build_bullet_index(store, {"project:p1"}, rebuild=False)
+    assert embedded == table.docs == ["Built a DeFi risk monitor."]
+    assert store._collection(cv_match.BULLET_COLLECTION).metadata["embedding_model"] == "another"
+
+
+def test_a_build_of_the_real_index_also_builds_the_bullets(store, monkeypatch, tmp_path):
+    """Catches the first CV run left to do it, or a build of a test store touching the real bullet index."""
+    kb = _mini_kb(tmp_path / "kb")
+    monkeypatch.setattr(config, "KB_DIR", kb)
+    monkeypatch.setattr(config, "CV_BULLET_INDEX_DIR", tmp_path / "bullets")
+    build_index(store, kb_dir=kb)
+    build_index(store)
+    assert not (tmp_path / "bullets").exists()
+    monkeypatch.setattr(build_vectordb, "VectorStore",
+                        lambda **kw: VectorStore(**kw) if kw else store)      # no arguments = the real index
+    build_index()
+    bullets = VectorStore(embedder=FakeEmbedder(), persist_dir=tmp_path / "bullets")
+    assert _docs(bullets, cv_match.BULLET_COLLECTION) == {"project:p1#b0": "Built a DeFi risk monitor."}
+
+
+def test_a_failed_bullet_index_does_not_fail_the_build(store, monkeypatch, tmp_path):
+    said = []
+
+    def fails(_store):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(config, "KB_DIR", _mini_kb(tmp_path / "kb"))
+    monkeypatch.setattr(build_vectordb, "VectorStore", lambda: store)
+    monkeypatch.setattr(build_vectordb, "build_bullets", fails)
+    monkeypatch.setattr(build_vectordb, "log", SimpleNamespace(exception=said.append))
+    counts, sizes = build_index()
+    assert counts["project"] == 2 and sizes["profile"] == store.count("profile") and len(said) == 1
+
+
+# --- education: an exact match needs degree, major and school (DEC-806) --------------------------
+_EDU = {"degree": "BS", "major": "Applied Mathematics", "institution": "Granite State University",
+        "coursework": ["Statistics"], "skills_gained": ["ETL"]}
+
+
+@pytest.mark.parametrize("degree, school, exact", [
+    ("BS in Applied Mathematics", "Granite State University", True),
+    ("B.S. Applied Mathematics (Hons)", "granite state university", True),
+    ("MS in Applied Mathematics", "Granite State University", False),
+    ("BS in Applied Physics", "Granite State University", False),
+    ("BS in Applied Mathematics", "Cascade Institute of Science", False),
+    ("BS in Applied Mathematics", "", False),
+    ("BS", "Granite State University", False),
+    ("Applied Mathematics", "Granite State University", False),
+], ids=["same", "dots-and-honours", "other-degree", "other-major", "other-school", "no-school", "degree-only",
+        "major-only"])
+def test_an_education_entry_is_exact_only_when_degree_major_and_school_agree(degree, school, exact):
+    """Catches a real entry never exact, or a bare "BS" exact with every BS record (#83)."""
+    node = _cvn("e", NodeKind.ENTRY, SectionType.EDUCATION, attrs={"degree": degree, "institution": school})
+    meta = {"type": "education", "degree": "BS", "major": "Applied Mathematics"}
+    assert cv_match.key_match(node, "education", ingest._education_text(_EDU), meta)[1] is exact
+
+
+def test_a_build_profile_education_entry_is_never_exact():
+    """Its metadata has no degree, so nothing proves it is the same one (DEC-806)."""
+    record = {"degree": "BS in Applied Mathematics", "school": "Granite State University"}
+    _, rtype, text, meta = ingest._manual_row({"id": "a", "section": "education", "record": record})
+    assert rtype == "education" and "Granite State University" in text
+    node = _cvn("e", NodeKind.ENTRY, SectionType.EDUCATION,
+                attrs={"degree": record["degree"], "institution": record["school"]})
+    assert cv_match.key_match(node, "education", text, meta)[1] is False
+
+
+def test_the_school_is_read_back_from_the_text_ingest_writes():
+    """Catches _education_text changing shape: no education entry would be exact again, with no error."""
+    assert ingest.education_school(ingest._education_text(_EDU), _EDU) == "Granite State University"
+    entry = {"section": "education", "record": {"degree": "BS", "school": "Granite State University"}}
+    assert ingest.education_school(ingest._build_profile_text(entry), {"type": "education"}) == ""
+
+
+# --- empty fields, and a build that is interrupted (DEC-808) -------------------------------------
+def test_an_empty_field_is_never_indexed_as_the_word_none(store, tmp_path):
+    """Catches a null embedded as "None", in a fixture or in a user's entry (#153)."""
+    kb = _mini_kb(tmp_path / "kb")
+    (kb / "profile" / "projects.json").write_text(json.dumps([
+        {"project_id": "p1", "basic_info": {"title": None, "domain": ["DeFi", None]}, "skills_demonstrated": None}]),
+        encoding="utf-8")
+    _write_entries(kb, [{"id": "a", "owner": "me", "section": "skills",
+                         "record": {"name": "Rust", "level": None, "tags": ["cli", None]}}])
+    ingest.build(store, kb_dir=kb)
+    docs = _docs(store)
+    assert not [i for i, doc in docs.items() if "None" in doc]
+    assert "DeFi" in docs["project:p1"] and docs["skill:a"] == "skills. name: Rust tags: cli"
+
+
+def test_a_null_record_id_names_the_file(store, tmp_path):
+    kb = _mini_kb(tmp_path / "kb")
+    (kb / "profile" / "skills.json").write_text(json.dumps([{"skill_id": None, "name": "Rust"}]), encoding="utf-8")
+    with pytest.raises(KeyError, match="skills.json.*skill_id"):
+        ingest.build(store, kb_dir=kb)
+
+
+def test_ctrl_c_during_a_build_keeps_the_old_index_and_no_half_built_copy(store, tmp_path):
+    """Catches users' text left in a staging copy that no account delete reaches (#153)."""
+    kb = _mini_kb(tmp_path / "kb")
+    _write_entries(kb, [_gap("a", "my answer")])
+    ingest.build(store, kb_dir=kb)
+    before, names = _docs(store), _names(store)
+
+    def ctrl_c(texts):
+        if "my answer" in texts:                              # the last batch: everything else is staged already
+            raise KeyboardInterrupt
+
+    store.embedder = HookEmbedder(ctrl_c)
+    with pytest.raises(KeyboardInterrupt):
+        ingest.build(store, kb_dir=kb)
+    assert _docs(store) == before and _names(store) == names
+
+
+@pytest.mark.parametrize("landed", [False, True], ids=["before-it-lands", "after-it-landed"])
+@pytest.mark.parametrize("nth", [1, 2, 3, 4])
+def test_ctrl_c_at_any_rename_puts_the_old_collections_back(store, monkeypatch, nth, landed):
+    """Catches no live index, or the good old one dropped, after an interrupt in the swap (#153)."""
+    for name in ("first", "second"):
+        store.add(name, ["r"], [f"old {name}"], _x(1))
+        store.add(name + ingest.STAGING_SUFFIX, ["r"], [f"new {name}"], _x(1))
+    real, renames = store._open, []
+
+    def interrupted(name):
+        col = real(name)
+
+        def modify(name):
+            renames.append(name)                              # old to backup, new to live; then the second pair
+            if len(renames) != nth or landed:
+                col.modify(name=name)
+            if len(renames) == nth:
+                raise KeyboardInterrupt
+        return SimpleNamespace(modify=modify)
+
+    monkeypatch.setattr(store, "_open", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        store.swap({name: name + ingest.STAGING_SUFFIX for name in ("first", "second")})
+    assert (_docs(store, "first"), _docs(store, "second")) == ({"r": "old first"}, {"r": "old second"})
+    assert not [n for n in _names(store) if n.endswith(BACKUP_SUFFIX)]
+
+
+# =============================================================================
+# Data Storage + Handling, 2026-12-24 and 12-25: the parser (DEC-705, DEC-710) and the export (DEC-703)
+# =============================================================================
+from datetime import datetime, timezone
+
+from state.state import Document
+from state.state_utils import scrub_cv_tree
+from utils import export
+from utils.cv_handling.cv_edit import render_without_contact
+
+_JOB = ["Work History", "Data Engineer | Acme Jan 2021 - Mar 2024", "\u2022 Built Airflow pipelines for the sales team"]
+_CONTACT_LINES = ["jane.doe@example.com", "+1 919 555 0123", "12 Rose Street, Raleigh, NC 27601"]
+
+
+def _parse(monkeypatch, *lines) -> CVTree:
+    """The real parser over these PDF lines."""
+    monkeypatch.setattr(cv_extract, "read_lines", lambda pdf: [cv_extract.Line(raw=raw, page=0) for raw in lines])
+    return cv_extract.parse_cv(Path("cv.pdf"))[0]
+
+
+@pytest.mark.parametrize("heading", ["Work History", "WORK HISTORY", "Work History:"])
+def test_work_history_opens_the_experience_section(monkeypatch, heading):
+    """Catches the jobs under it landing in the header, where nothing matches them (#149)."""
+    header, experience = _parse(monkeypatch, "Jane Doe", heading, *_JOB[1:]).root.children
+    assert [c.text for c in header.children] == ["Jane Doe"]
+    assert experience.section_type is SectionType.EXPERIENCE
+    (job,) = experience.children
+    assert job.attrs == {"role": "Data Engineer", "org": "Acme", "date_range": "Jan 2021 - Mar 2024"}
+    assert [(b.kind, b.text) for b in job.children] == [
+        (NodeKind.BULLET, "Built Airflow pipelines for the sales team")]
+
+
+def _sections(tree: CVTree) -> list[tuple[SectionType, str]]:
+    return [(s.section_type, s.title) for s in tree.root.children]
+
+
+def test_volunteer_work_opens_its_own_section_below_the_header(monkeypatch):
+    """Catches it filed as an `other` section, which nothing matches (DEC-714)."""
+    tree = _parse(monkeypatch, "Jane Doe", *_JOB, "Volunteer Work", "Mentor | Code Club Jan 2020 - Mar 2021")
+    assert _sections(tree)[1:] == [(SectionType.EXPERIENCE, "Work History"),
+                                   (SectionType.RESPONSIBILITIES, "Volunteer Work")]
+    assert [e.attrs["role"] for e in tree.root.children[2].children] == ["Mentor"]
+
+
+def test_volunteer_work_inside_the_header_opens_nothing(monkeypatch):
+    """Catches the header ending early: the contact lines after it would count as CV content (DEC-714)."""
+    tree = _parse(monkeypatch, "Jane Doe", "Volunteer Work", *_CONTACT_LINES, *_JOB)
+    assert [t for t, _ in _sections(tree)] == [SectionType.HEADER, SectionType.EXPERIENCE]
+    assert [c.text for c in tree.root.children[0].children] == ["Jane Doe", "Volunteer Work", *_CONTACT_LINES]
+
+
+def test_a_wrapped_bullet_ending_in_volunteer_work_opens_nothing(monkeypatch):
+    """Catches a sentence cut in two because its last line reads like a rarer heading (DEC-714)."""
+    tree = _parse(monkeypatch, "Jane Doe", *_JOB, "volunteer work")
+    assert len(tree.root.children) == 2
+    (bullet,) = tree.root.children[1].children[0].children
+    assert bullet.text == "Built Airflow pipelines for the sales team volunteer work"
+
+
+@pytest.mark.parametrize("token, text", [
+    ("usingElizaOS", "using ElizaOS"), ("usingElizaOS.", "using ElizaOS."), ("basedInUK", "based In UK"),
+    ("improvingSharpe", "improving Sharpe"), ("ElizaOS", "ElizaOS"),
+])
+def test_split_camel_puts_back_one_space_and_keeps_a_names_ending(token, text):
+    """Catches "Eliza OS", or "InUK" left joined (DEC-714)."""
+    assert cv_extract.split_camel(token) == text
+
+
+@pytest.mark.parametrize("title", ["Contact", "Get In Touch"])
+def test_a_contact_section_after_a_job_reaches_neither_the_log_nor_the_critic(monkeypatch, title):
+    """Catches an email, phone or home address in a run log or a prompt. The parser has no contact
+    rule: the section is an `other` one, dropped by its title (DEC-710)."""
+    tree = _parse(monkeypatch, "Jane Doe", *_JOB, title, *_CONTACT_LINES)
+    assert [(s.section_type, s.title) for s in tree.root.children][1:] == [
+        (SectionType.EXPERIENCE, "Work History"), (SectionType.OTHER, title)]
+    dumped = tree.model_dump(mode="json")
+    assert all(line in json.dumps(dumped) for line in _CONTACT_LINES)       # the tree itself keeps them
+    scrubbed = scrub_cv_tree(dumped)
+    assert [s["title"] for s in scrubbed["root"]["children"]] == ["Work History"]
+    for out in (json.dumps(scrubbed), render_without_contact(tree)):
+        assert "Built Airflow pipelines for the sales team" in out
+        assert [x for x in ("jane.doe", "555", "Rose Street", "Raleigh", "27601") if x in out] == []
+
+
+@pytest.mark.parametrize("exported_before", [False, True], ids=["first-export", "re-export"])
+def test_an_export_whose_md_fails_puts_the_txt_back(monkeypatch, tmp_path, exported_before):
+    """Catches a new .txt beside the old .md, or the earlier good pair destroyed (DEC-703)."""
+    monkeypatch.setattr(config, "OUTPUTS_DIR", tmp_path / "outputs")
+    real, tried = export._atomic_write, []
+
+    def save(content):
+        return export.export_document(Document(kind="cv", content=content), owner="me", run_id="r1",
+                                      role_title="Data Engineer", when=datetime(2026, 1, 2, tzinfo=timezone.utc))
+
+    def md_fails(path, text):
+        tried.append((path.suffix, text))
+        if path.suffix == ".md":
+            raise OSError("disk full")
+        real(path, text)
+
+    if exported_before:
+        save("# version one")
+    monkeypatch.setattr(export, "_atomic_write", md_fails)
+    with pytest.raises(OSError, match="disk full"):
+        save("# version two")
+    assert tried[:2] == [(".txt", "version two\n"), (".md", "# version two")]     # the new .txt was already saved
+    left = {p.suffix: p.read_text(encoding="utf-8") for p in (tmp_path / "outputs").rglob("*") if p.is_file()}
+    assert left == ({".md": "# version one", ".txt": "version one\n"} if exported_before else {})

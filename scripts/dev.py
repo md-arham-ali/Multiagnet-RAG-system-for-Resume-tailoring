@@ -60,6 +60,16 @@ DIM, RED, GREEN, YELLOW, BLUE, MAGENTA, RESET = (
 ACCESS_RE = re.compile(r'"(?P<method>[A-Z]+) (?P<path>\S+) HTTP/[\d.]+" (?P<status>\d{3})')
 
 
+# A run stream's URL can carry a credential (?token=, or a one-use ?ticket=). Masked by name
+# wherever it sits in a line, so a traceback or an nginx error line is covered too.
+_SECRET_QUERY_RE = re.compile(r'\b(token|ticket)=[^\s&"\'<>]+', re.IGNORECASE)
+
+
+def redact(line: str) -> str:
+    """The line without any credential in it. Used before a line is saved or printed."""
+    return _SECRET_QUERY_RE.sub(r"\1=***", line)
+
+
 def env_value(key: str) -> str:
     """Read one key out of the environment or .env without importing config
     (keeps this script runnable even when the venv is half-built)."""
@@ -177,7 +187,7 @@ class Service:
         tag = f"{self.color}[{self.name}]{RESET}"
         with self.log_path.open("w") as log:
             for line in self.proc.stdout:
-                line = line.rstrip("\n")
+                line = redact(line.rstrip("\n"))
                 log.write(line + "\n")
                 log.flush()
 
@@ -192,10 +202,12 @@ class Service:
                     print(f"{tag} {line}")
 
     def stop(self) -> None:
+        if not self.proc:            # never started: nothing to stop, and stop_cmd's program may be missing
+            return
         if self.stop_cmd:
             subprocess.run(self.stop_cmd, cwd=str(self.cwd),
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if not self.proc or self.proc.poll() is not None:
+        if self.proc.poll() is not None:
             return
         try:
             # Kill the group, not just the leader: uvicorn --reload and npm both
@@ -221,12 +233,19 @@ def supervise(services: list[Service]) -> int:
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
 
-    for svc in services:
-        print(f"{DIM}starting {svc.name}: {' '.join(svc.cmd)}{RESET}")
-        svc.start(stamp)
-
     exit_code = 0
     try:
+        # Inside the try: a child has its own process group, so if a later one cannot
+        # start, only the finally below stops the ones already running.
+        for svc in services:
+            print(f"{DIM}starting {svc.name}: {' '.join(svc.cmd)}{RESET}")
+            try:
+                svc.start(stamp)
+            except OSError as exc:
+                print(f"{RED}could not start {svc.name}: {exc}{RESET}")
+                exit_code = 1
+                stopping.set()
+                break
         while not stopping.is_set():
             for svc in services:
                 if svc.proc and svc.proc.poll() is not None:
@@ -297,8 +316,8 @@ def preflight(need_frontend: bool, docker: bool, need_backend: bool = True) -> l
 
     if not env_value("ADMIN_TOKEN"):
         problems.append(
-            "ADMIN_TOKEN is empty in .env — no access request can be approved, so "
-            "no user token can be issued and the UI stays on the login screen.\n"
+            "ADMIN_TOKEN is empty in .env — fine if you sign in with an admin account "
+            "(python -m backend.admin_cli init); the smoke and probe scripts need it.\n"
             "      generate one:  python -c \"import secrets; "
             "print(secrets.token_urlsafe(32))\""
         )
@@ -309,6 +328,9 @@ def preflight(need_frontend: bool, docker: bool, need_backend: bool = True) -> l
             f"      watch it instead:  python scripts/dev.py monitor\n"
             f"      or find it:        lsof -ti:{BACKEND_PORT}"
         )
+
+    if need_frontend and not shutil.which(tool := "docker" if docker else "npm"):
+        problems.append(f"`{tool}` is not installed or not on PATH")
 
     if need_frontend and not docker:
         if not (FRONTEND_DIR / "node_modules").exists():
@@ -380,7 +402,7 @@ def cmd_monitor(args: argparse.Namespace) -> int:
                 if not line:
                     time.sleep(0.25)
                     continue
-                line = line.rstrip("\n")
+                line = redact(line.rstrip("\n"))   # again here: logs from before 2026-12-24 hold raw URLs
                 hit = ACCESS_RE.search(line)
                 if hit:
                     calls[f"{hit['method']} {hit['path'].split('?')[0]}"] += 1
@@ -422,21 +444,26 @@ def cmd_smoke(args: argparse.Namespace) -> int:
             return 1
         print(f"{DIM}starting a backend for the smoke run…{RESET}")
         started = backend_service(offline=args.offline)
-        # #86 item 3: a server this command starts keeps its accounts, uploads and run logs in a
-        # temp folder, removed at the end, so smoke users never reach knowledge_base/auth/.
+        # #86 item 3: a server this command starts keeps these seven stores in a temp folder,
+        # removed at the end, so smoke users and their CV text never reach the real ones.
+        # Its own log stays in logs/dev/; the knowledge base is the real one (offline runs only read it).
         scratch = Path(tempfile.mkdtemp(prefix="smoke-"))
         started.env.update({"KB_AUTH_DIR": str(scratch / "auth"),
                             "CV_UPLOADS_DIR": str(scratch / "uploads"),
-                            "RUNS_DIR": str(scratch / "runs")})
+                            "RUNS_DIR": str(scratch / "runs"),
+                            "LOGPLANE_DIR": str(scratch / "logplane"),
+                            "OUTPUTS_DIR": str(scratch / "outputs"),
+                            "CHECKPOINT_DB": str(scratch / "checkpoints.sqlite"),
+                            "PLAN_CACHE_DIR": str(scratch / "plan_cache")})
         print(f"{DIM}smoke data goes to {scratch}, deleted afterwards{RESET}")
-        started.start(stamp)
-        if not wait_healthy():
-            print(f"{RED}backend never became healthy — see "
-                  f"{started.log_path}{RESET}")
-            started.stop()
-            return 1
 
     try:
+        if started:
+            started.start(stamp)
+            if not wait_healthy():
+                print(f"{RED}backend never became healthy — see "
+                      f"{started.log_path}{RESET}")
+                return 1
         base = f"http://127.0.0.1:{BACKEND_PORT}/api"
         # #85: the smoke test used to be hard-wired to :8000 while this launcher
         # served :8002, so it graded a stale server from a previous week and one
@@ -455,6 +482,10 @@ def cmd_smoke(args: argparse.Namespace) -> int:
             print(f"\n{DIM}stopping the backend this run started…{RESET}")
             started.stop()
         if scratch:
+            # Gate snapshots have no setting of their own: they go to logs/<run id>/. The run
+            # logs in the temp folder name exactly the runs this smoke test made.
+            for run_log in (scratch / "runs").glob("*.json"):
+                shutil.rmtree(ROOT / "logs" / run_log.stem, ignore_errors=True)
             shutil.rmtree(scratch, ignore_errors=True)
 
 

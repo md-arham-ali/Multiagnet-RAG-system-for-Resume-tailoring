@@ -12,8 +12,8 @@ token reaches a log file.
     (restart the server)
     .venv/bin/python scripts/probe_backend.py --resume   # section 12: interrupted -> resume -> done
 
-Creates two accounts (probe-<stamp>-a / -b) with the sample CV. Never writes
-Build-Profile entries (there is no delete route, bugs_audit_fixed.md #119).
+Creates two accounts (probe-<stamp>-a / -b) with the sample CV and leaves them there.
+Writes no Build-Profile entry itself; a gate-2 answer saves one under its account.
 Reads ADMIN_TOKEN from .env and never prints a token. Exits non-zero if a check fails.
 """
 
@@ -36,7 +36,7 @@ import httpx
 
 import config
 
-BASE = os.getenv("SMOKE_BASE", "http://127.0.0.1:8000/api")
+BASE = os.getenv("SMOKE_BASE") or f"http://127.0.0.1:{config.BACKEND_PORT}/api"
 STATE_FILE = Path(tempfile.gettempdir()) / "probe_backend_state.json"   # outside every scanned folder
 PASS, FAIL, KNOWN = "\033[32m✓\033[0m", "\033[31m✗\033[0m", "\033[33m⚠\033[0m"
 REFUSED = (403, 404)
@@ -89,7 +89,7 @@ def start(c: httpx.Client, token: str, jd: str, request_id: str | None = None) -
 def first_gate(c: httpx.Client, run_id: str, token: str, limit: float = 120.0) -> dict | None:
     """Read the stream until the first gate_wait; None if the run ends first."""
     deadline = time.time() + limit
-    with c.stream("GET", f"/runs/{run_id}/events", params={"token": token}) as r:
+    with c.stream("GET", f"/runs/{run_id}/events", headers=auth(token)) as r:
         for line in r.iter_lines():
             if line.startswith("data: "):
                 ev = json.loads(line[6:])
@@ -114,7 +114,7 @@ def drive(run_id: str, token: str, stop_at: str | None = None, limit: float = 30
     last = time.time()
     deadline = time.time() + limit
     try:
-        with c.stream("GET", f"/runs/{run_id}/events", params={"token": token}) as r:
+        with c.stream("GET", f"/runs/{run_id}/events", headers=auth(token)) as r:
             out["status"] = r.status_code
             for line in r.iter_lines():
                 now = time.time()
@@ -196,7 +196,7 @@ def main_phase(admin: str) -> int:
     check("the same client_request_id returns the same run",
           again.status_code == 200 and again.json().get("run_id") == run_a1, again.text[:200])
     left = c.get("/auth/me", headers=auth(a["token"])).json().get("runs_remaining")
-    check("the retried start spent nothing", left == config.DEFAULT_RUN_ALLOWANCE - 1, f"runs_remaining={left}")
+    check("a demo start and its retry spent nothing", left == config.DEFAULT_RUN_ALLOWANCE, f"runs_remaining={left}")
 
     print("\n2. gate input bounds, on the real graph (gate 1 open)")
     gate = first_gate(c, run_a1, a["token"])
@@ -218,8 +218,9 @@ def main_phase(admin: str) -> int:
     check("B answering A's gate -> 403", r.status_code == 403, str(r.status_code))
     r = c.post(f"/runs/{run_a1}/resume", headers=auth(b["token"]))
     check("B resuming A's run -> 403", r.status_code == 403, str(r.status_code))
-    r = c.get(f"/runs/{run_a1}/events", params={"token": b["token"]})
-    check("B opening A's stream -> 403", r.status_code == 403, str(r.status_code))
+    # stream(), not get(): were B wrongly let in, get() would wait on this open run forever.
+    with c.stream("GET", f"/runs/{run_a1}/events", headers=auth(b["token"])) as r:
+        check("B opening A's stream -> 403", r.status_code == 403, str(r.status_code))
     gate = first_gate(c, run_a1, a["token"])
     check("A's gate 1 is still open after B's attempts", bool(gate) and gate["gate"] == "gate1_requirements")
 
@@ -315,12 +316,14 @@ def main_phase(admin: str) -> int:
         check("no export carries a raw token", all(t not in ta + tb for t in (a["token"], b["token"])))
 
     print("\n11. no raw token in a log or data file")
-    roots = [config.BASE_DIR / "logs" / "logplane", config.RUNS_DIR, config.OUTPUTS_DIR,
+    roots = [config.LOGPLANE_DIR, config.RUNS_DIR, config.OUTPUTS_DIR,
              config.CV_UPLOADS_DIR / a["profile_id"], config.CV_UPLOADS_DIR / b["profile_id"]]
     roots += [config.BASE_DIR / "logs" / rid for rid in (run_a1, run_a2, run_b1)]
     files = [p for root in roots if root.exists() for p in root.rglob("*") if p.is_file()]
-    files += [config.KB_AUTH_DIR / n for n in ("requests.json", "profiles.json")]   # tokens.json IS the credential store
-    hits = sorted({str(p.relative_to(config.BASE_DIR)) for p in files if p.exists()
+    # The database keeps only a hash and a 6-character prefix, so a whole token there is a leak.
+    # Its -wal file holds rows not merged yet. The pre-B1 JSON files cannot hold a token made now.
+    files += [p for p in (config.KB_AUTH_DIR / f"accounts.db{end}" for end in ("", "-wal")) if p.is_file()]
+    hits = sorted({str(p) for p in files if p.exists()
                    for t in (a["token"], b["token"]) if t.encode() in p.read_bytes()})
     check(f"neither probe token in {len(files)} files", not hits, str(hits[:5]))
 

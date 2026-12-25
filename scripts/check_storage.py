@@ -33,6 +33,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -57,6 +58,12 @@ def known(label: str, ok: bool, ref: str, detail: str = "") -> None:
 
 def rel(p: Path) -> str:
     return str(p.relative_to(ROOT)) if p.is_relative_to(ROOT) else str(p)
+
+
+def read_only(db: Path) -> sqlite3.Connection:
+    """Open for reading only. as_uri() escapes a space, `?` or `#` in the path, which a
+    plain f"file:{db}" does not. Not immutable=1: that would skip the unmerged -wal file."""
+    return sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
 
 
 # ----------------------------------------------------------------------------- scan
@@ -104,12 +111,35 @@ def scan() -> None:
     known("no test entry left in the shared pool", not tests, "#119 item 4 (no delete route)", str(tests))
 
     print("\n5. auth records agree with each other")
-    auth = config.KB_AUTH_DIR
-    tokens = json.loads((auth / "tokens.json").read_text(encoding="utf-8") or "[]")
-    profiles = json.loads((auth / "profiles.json").read_text(encoding="utf-8") or "[]")
-    requests = json.loads((auth / "requests.json").read_text(encoding="utf-8") or "[]")
+    # Since B1 the auth records live in accounts.db; the three JSON files are a frozen
+    # pre-import copy. Read-only open so a scan can never create or change the database.
+    # Nothing secret is printed: hashes are only compared, the password tables only counted.
+    from backend.auth.db import DB_NAME, SCHEMA_VERSION
+    db_file = config.KB_AUTH_DIR / DB_NAME
+    tokens, profiles, requests, counts, stray_passwords = [], [], [], {}, []
+    if not db_file.exists():
+        check(f"{DB_NAME} exists (start the server once so it imports the JSON)", False, str(db_file))
+    else:
+        try:
+            with closing(read_only(db_file)) as con:
+                con.row_factory = sqlite3.Row
+                row = con.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()
+                version = row["value"] if row else None
+                check(f"schema is version {SCHEMA_VERSION}", version == str(SCHEMA_VERSION),
+                      f"found {version}; an older one is upgraded when the server starts")
+                tokens = [dict(r) for r in con.execute("SELECT id, token_hash, profile_id FROM tokens")]
+                profiles = [dict(r) for r in con.execute("SELECT profile_id, identifier_norm FROM profiles")]
+                requests = [dict(r) for r in con.execute("SELECT id, status, token_id FROM requests")]
+                counts = {t: con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in
+                          ("admins", "admin_sessions", "user_credentials", "user_sessions",
+                           "request_passwords", "user_state")}
+                stray_passwords = [r[0] for r in con.execute(
+                    "SELECT p.request_id FROM request_passwords p LEFT JOIN requests r ON r.id = p.request_id "
+                    "WHERE r.status IS NOT 'pending'")]
+        except sqlite3.Error as exc:
+            check(f"{DB_NAME} can be read", False, f"{type(exc).__name__}: {exc}")
     check("token ids unique", len({t["id"] for t in tokens}) == len(tokens))
-    check("raw tokens unique", len({t["token"] for t in tokens}) == len(tokens))
+    check("token hashes unique", len({t["token_hash"] for t in tokens}) == len(tokens))
     pids = {p["profile_id"] for p in profiles}
     check("profile ids unique", len(pids) == len(profiles))
     names = Counter(p["identifier_norm"] for p in profiles)
@@ -121,7 +151,12 @@ def scan() -> None:
           f"{sum(r.get('status') == 'pending' for r in requests)} pending requests)")
     approved_ghosts = [r["id"] for r in requests if r.get("status") == "approved" and r.get("token_id")
                        and r["token_id"] not in {t["id"] for t in tokens}]
-    check("every approved request points at a live token", not approved_ghosts, str(approved_ghosts[:5]))
+    # The row, not a live token: a revoked or replaced token keeps its row, and a password
+    # account's request points at the token row that holds its runs.
+    check("every approved request's token row exists", not approved_ghosts, str(approved_ghosts[:5]))
+    check("only a waiting sign-up still holds a password", not stray_passwords, str(stray_passwords[:5]))
+    if counts:
+        print("    (rows: " + ", ".join(f"{t} {n}" for t, n in counts.items()) + ")")
 
     print("\n6. run logs and the files they point at")
     from backend.runs import registry
@@ -173,7 +208,7 @@ def scan() -> None:
     print("\n8. the checkpoint database")
     db = Path(config.CHECKPOINT_DB)
     if db.exists():
-        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as con:
+        with closing(read_only(db)) as con:
             result = con.execute("PRAGMA integrity_check").fetchone()[0]
         check(f"{rel(db)} integrity_check ({db.stat().st_size / 1e6:.1f} MB)", result == "ok", result)
     else:
@@ -181,7 +216,7 @@ def scan() -> None:
 
     print("\n9. the log plane")
     bad = []
-    lp = config.BASE_DIR / "logs" / "logplane"
+    lp = config.LOGPLANE_DIR
     for p in sorted(lp.glob("*.jsonl")) if lp.exists() else []:
         for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
             try:
@@ -306,6 +341,63 @@ def stress() -> None:
           f" rename leaves one; nothing deletes it, and section 2 of --scan flags any in the real folders)")
     check("a rewritten file keeps its mode (0644, not mkstemp's 0600)", (victim.stat().st_mode & 0o777) == 0o644,
           oct(victim.stat().st_mode & 0o777))
+    _stress_accounts(tmp)
+
+
+def _stress_accounts(tmp: Path) -> None:
+    """Sign-in races (bug #131.D3) on an accounts.db in `tmp`, at the store the routes call.
+    That /user/register answers QueueFull with a 503 is a route check, not covered here."""
+    config.KB_AUTH_DIR = tmp / "auth"          # before the first call: the store resolves it per call
+    from backend.auth import db, store, user_accounts
+
+    print("\n15. 15 threads x 4 logins with the old password while it changes")
+    old, new = "old-password-for-stress", "new-password-for-stress"
+    request = store.register_password_request("Stress User", old)
+    profile_id = store.approve_request(request["id"])["profile_id"]
+    opened: list[str] = []
+    changed: list[int] = []
+
+    def login_or_change(i):
+        if i == 0:
+            changed.append(user_accounts.change_password(profile_id, old, new))
+            return
+        for _ in range(4):
+            session, _reason = store.user_login("Stress User", old)
+            if session:
+                opened.append(session["session"])
+    errs = _hammer(16, login_or_change)
+    alive = sum(1 for raw in opened if user_accounts.resolve_session(raw)[0])
+    check("the password change went through", len(changed) == 1 and not errs,
+          str(Counter(type(e).__name__ for e in errs)))
+    check(f"no session of the old password survives ({len(opened)} opened, {alive} alive)", alive == 0)
+    check("the old password is refused, the new one signs in",
+          store.user_login("Stress User", old)[0] is None and store.user_login("Stress User", new)[0] is not None)
+
+    print(f"\n16. sign-up flood: 16 threads x 7, room for {store.MAX_PENDING}")
+    queued: list[str] = []
+    refused: list[int] = []
+
+    def sign_up(i):
+        for k in range(7):
+            try:
+                queued.append(store.register_password_request(f"Flood {i}-{k}", old)["id"])
+            except store.QueueFull:
+                refused.append(1)
+    errs = _hammer(16, sign_up)
+    with db.reading() as conn:
+        waiting = conn.execute("SELECT COUNT(*) FROM requests WHERE status = 'pending'").fetchone()[0]
+    check(f"the queue stops at its limit ({waiting} waiting, {len(refused)} refused)",
+          waiting == len(queued) == store.MAX_PENDING and len(refused) == 112 - store.MAX_PENDING and not errs,
+          str(Counter(type(e).__name__ for e in errs)))
+    check("an existing account still signs in", store.user_login("Stress User", new)[0] is not None)
+    if queued:
+        store.reject_request(queued[0])
+        try:
+            store.register_password_request("After The Flood", old)
+            room = True
+        except store.QueueFull:
+            room = False
+        check("a decided request frees its place", room)
 
 
 def main() -> int:

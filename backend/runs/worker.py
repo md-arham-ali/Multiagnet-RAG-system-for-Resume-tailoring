@@ -20,7 +20,9 @@ artifact (bugs.md #10) - instead of killing the run here at the bridge.
 
 from __future__ import annotations
 
+import logging
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 
 from langgraph.types import Command
@@ -29,7 +31,7 @@ from pydantic import BaseModel
 import config
 from backend import logplane
 from state.state import GraphState
-from state.state_utils import scrub_cv_tree
+from state.state_utils import scrub_cv_artifact, scrub_cv_tree
 
 # Imported lazily, not at module scope: agents/profile.py instantiates
 # Retriever(reranker=Reranker()) at import time, which pulls in PyTorch and
@@ -83,6 +85,39 @@ GATES = {
 STUB_NODES = {"verifier", "evaluation"}
 
 
+def _open_checkpointer():
+    global MAKE_CHECKPOINTER
+    if MAKE_CHECKPOINTER is None:
+        from utils.checkpointer import make_checkpointer
+
+        MAKE_CHECKPOINTER = make_checkpointer
+    checkpointer = MAKE_CHECKPOINTER()
+    # SQLite only marks freed space as free. On every connection, runs included:
+    # an ordinary write moves rows between pages and leaves old copies behind,
+    # which deleting the row later cannot reach (DEC-401).
+    checkpointer.conn.execute("PRAGMA secure_delete=ON")
+    return checkpointer
+
+
+def erase_checkpoints(run_ids: list[str]) -> None:
+    """Delete every checkpoint of these finished runs (DEC-401). The space is
+    overwritten (_open_checkpointer), and the write-ahead log, which holds
+    copies of old pages, is emptied."""
+    checkpointer = _open_checkpointer()
+    try:
+        conn = checkpointer.conn
+        conn.execute("PRAGMA busy_timeout=15000")   # another run may be writing
+        for run_id in run_ids:
+            checkpointer.delete_thread(run_id)
+        # Waits 1 s at most: with another run open this can be refused, and the
+        # rows are gone either way. SQLite reuses the log from the start later.
+        conn.execute("PRAGMA busy_timeout=1000")
+        if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+            log.info("checkpoint log not emptied yet: another run has it open")
+    finally:
+        checkpointer.conn.close()
+
+
 def _build_graph():
     """Compile the graph on a per-run checkpointer. Returns (graph, checkpointer).
 
@@ -90,16 +125,12 @@ def _build_graph():
     execute concurrently on their own threads. A fresh connection per run is
     cheaper than reasoning about sharing one across them.
     """
-    global BUILD_GRAPH, MAKE_CHECKPOINTER
+    global BUILD_GRAPH
     if BUILD_GRAPH is None:
         from agents.supervisor import build_graph
 
         BUILD_GRAPH = build_graph
-    if MAKE_CHECKPOINTER is None:
-        from utils.checkpointer import make_checkpointer
-
-        MAKE_CHECKPOINTER = make_checkpointer
-    checkpointer = MAKE_CHECKPOINTER()
+    checkpointer = _open_checkpointer()
     return BUILD_GRAPH(checkpointer=checkpointer), checkpointer
 
 
@@ -144,7 +175,8 @@ def _scrub_cv_tree(tree: dict) -> dict:
     now a one-line delegation. The gate snapshot needed the same rule and
     could not import backend/ (bugs_audit_fixed.md #72 item 4); two copies of
     one privacy rule is exactly how this one came to be applied on one path
-    and not the other. The name stays - tests/test_backend_api.py calls it.
+    and not the other. The name stays for the tests; a run's own events go through
+    `scrub_cv_artifact`, which uses the same rule (DEC-428).
     """
     return scrub_cv_tree(tree)
 
@@ -178,12 +210,12 @@ def _match_counts(line_links: list[dict]) -> dict[str, int]:
 _NOTHING_BUT_STAGE = {"stage"}
 
 
-def _log_run(run: dict, event: str, **fields) -> None:
+def _log_run(run: dict, event: str, actor: str = "account", **fields) -> None:
     """One entry in the log plane's `run` kind (backend/bugs.md "2026-10-09
     (design)" §5) - the account's own run timeline, separate from the SSE
-    event trail in run["events"]: `actor="account"` throughout, since every
-    event here is either a direct answer from the run's owner or a
-    consequence of a run they started. Never raises (logplane.write's own
+    event trail in run["events"]: `actor="account"`, since an event here is a
+    consequence of a run its owner started. The one exception is an answer an
+    admin gave, whose `actor` is passed in (DEC-414). Never raises (logplane.write's own
     contract) and never carries anything beyond what §5's "who sees what"
     table lists as run-kind-visible (node/gate names, durations, decisions,
     error messages) - never prompt/response text, stack traces or paths."""
@@ -193,7 +225,7 @@ def _log_run(run: dict, event: str, **fields) -> None:
     # exception that escaped the worker, losing the run_error it was in the
     # middle of reporting. A log line that cannot name its account is still
     # worth writing; a run that cannot report why it failed is not acceptable.
-    logplane.write("run", event=event, actor="account", profile_id=run.get("owner"),
+    logplane.write("run", event=event, actor=actor, profile_id=run.get("owner"),
                     run_id=run.get("id"), fields=fields)
 
 
@@ -216,22 +248,73 @@ def _emit_routing(run: dict, fields: dict) -> str | None:
 
 def _drain(run: dict, graph, stream_input, cfg: dict):
     """Traced wrapper: one Langfuse segment per stretch between gates."""
+    from agents.base import RunCancelled
     from utils import observability
 
     with observability.segment(run, "resume-gate" if isinstance(stream_input, Command) else "start-run"):
-        return _drain_stream(run, graph, stream_input, cfg)
+        try:
+            return _drain_stream(run, graph, stream_input, cfg)
+        except RunCancelled:
+            # Stopped while a model call waited to try again (`set_cancel_check`
+            # in _drive). The step has no result, so it gets no node_done.
+            return _ABORTED
+
+
+# Returned by _drain_stream when the run was aborted (superseded or stopped,
+# DEC-294) between two steps: the stream is left there and the run ends as
+# run_stopped. Before this an abort reached a run only at its next gate, so a
+# stop sent mid-way let every step up to that gate run (and, live, spend).
+_ABORTED = object()
+
+# The final gate. Once it is answered approve or edit the run is only saving the
+# accepted CV (evaluation, then _close): an abort is ignored from there on, so a
+# stop or a newer run never throws the approved CV away (bugs_audit_fixed #140.1,
+# DEC-295). registry.stop refuses such a run with 409.
+FINAL_GATE = "gate4_document"
+_FINAL_ACCEPTING = {"approve", "edit"}
+
+
+def _stop_now(run: dict) -> bool:
+    """Aborted, and not past an accepted final review."""
+    return bool(run.get("aborted")) and not run.get("final_accepted")
+
+
+def final_accepted_in(events: list[dict]) -> bool:
+    """The trail's last gate event is an approve/edit of the final review:
+    the CV was accepted and the run was only saving it. Read by
+    registry.resume (a restart in that window, #145.3) and list_for."""
+    for event in reversed(events):
+        kind = event.get("type")
+        if kind == "gate_wait":
+            return False
+        if kind == "gate_done":
+            return event.get("gate") == FINAL_GATE and event.get("decision") in _FINAL_ACCEPTING
+    return False
 
 
 def _drain_stream(run: dict, graph, stream_input, cfg: dict):
-    """Stream until the graph pauses at a gate (payload returned) or ends (None)."""
+    """Stream until the graph pauses at a gate (payload returned), ends
+    (None), or the run is aborted between steps (_ABORTED)."""
+    # The abort is checked after an update is emitted, not before (#140.2,
+    # DEC-296): the step that just finished was paid for, so its node_done goes
+    # out first. Only a routing update (which would announce the next step) and
+    # a gate (which would open a review nobody will answer) stop before emitting.
     started_at: dict[str, float] = {}
     for update in graph.stream(stream_input, config=cfg, stream_mode="updates"):
         for node, fields in update.items():
             if node == "__interrupt__":
+                if _stop_now(run):
+                    return _ABORTED
                 # A tuple of Interrupt objects, not a dict of state fields. The
                 # stream is over at this point; the run resumes via Command.
                 return fields[0].value
+            if node == "supervisor" and _stop_now(run):
+                return _ABORTED
             time.sleep(run["pace"])
+            if node == "supervisor" and _stop_now(run):
+                # Again after the pause (#143.2): a stop that landed during it
+                # must not announce a node_start for a step that never runs.
+                return _ABORTED
             if node == "supervisor":
                 started = _emit_routing(run, fields)
                 if started is not None:
@@ -264,8 +347,9 @@ def _drain_stream(run: dict, graph, stream_input, cfg: dict):
                 extra["unchanged"] = True
                 artifact = None
             elif node == "cv_link":
-                if "cv_tree" in artifact:
-                    artifact = {**artifact, "cv_tree": _scrub_cv_tree(artifact["cv_tree"])}
+                # The tree and its links together: a link repeats its line's text,
+                # so a phone number masked in one was still in the other (DEC-428).
+                artifact = scrub_cv_artifact(artifact)
                 if "line_links" in artifact:
                     extra["match_counts"] = _match_counts(artifact["line_links"])
             if artifact is None:
@@ -278,6 +362,8 @@ def _drain_stream(run: dict, graph, stream_input, cfg: dict):
             # pace_seconds" for every node regardless of real work done.
             since_start = time.monotonic() - started_at.pop(node, time.monotonic())
             _log_run(run, "node_done", node=node, duration_s=round(max(0.0, since_start - run["pace"]), 3))
+        if _stop_now(run):
+            return _ABORTED
     return None
 
 
@@ -315,7 +401,8 @@ def gate_info(payload: dict) -> dict:
     can check a gap_answers key against the questions THIS gate actually
     asked, rather than trusting whatever a client sends (bugs.md
     2026-10-09 "Round 8-10" #1b) - a mismatched key would otherwise reach
-    enrich() as a near-duplicate "QUESTION: No question found" block.
+    enrich() as a near-duplicate "QUESTION: No question found" block. The two
+    round numbers are kept for `_honoured`; None in a payload without them.
     """
     gate_name = payload.get("gate")
     gate = GATES.get(gate_name)
@@ -324,7 +411,21 @@ def gate_info(payload: dict) -> dict:
             f"The graph opened a gate the bridge does not know: {gate_name!r}. "
             f"Known: {sorted(GATES)}."
         )
-    return {**gate, "gate": gate_name, "gap_questions": payload.get("gap_questions") or []}
+    return {**gate, "gate": gate_name, "gap_questions": payload.get("gap_questions") or [],
+            "revision": payload.get("revision"), "max_revisions": payload.get("max_revisions")}
+
+
+def _honoured(gate: dict, decision: str) -> dict:
+    """`{"honoured": bool}` for the gate_done event (#132.A1): False for a
+    reject the graph cannot follow, because the run is out of redo rounds. The
+    rule is the Supervisor's own. `{}` when the payload had no round numbers:
+    the screen reads an absent key as unknown."""
+    revision, cap = gate.get("revision"), gate.get("max_revisions")
+    if not isinstance(revision, int) or not isinstance(cap, int):
+        return {}
+    from agents.supervisor import answer_honoured   # lazy, as in _build_graph
+
+    return {"honoured": answer_honoured(decision, revision, cap)}
 
 
 def _park(run: dict, payload: dict) -> None:
@@ -338,6 +439,15 @@ def _park(run: dict, payload: dict) -> None:
     """
     gate = gate_info(payload)
     run["gate"] = gate
+    emit_gate_wait(run, gate, payload)
+    _persist(run)
+    _log_run(run, "gate_opened", gate=gate["gate"])
+
+
+def emit_gate_wait(run: dict, gate: dict, payload: dict) -> None:
+    """The gate_wait event for an open gate. Also used by registry.resume when
+    the saved trail does not end on it (its gate_done was persisted, #143.1,
+    but the graph never took the answer), so the review screen reopens."""
     extras = {k: v for k, v in payload.items() if k not in _PAYLOAD_NOT_PASSED}
     emit(
         run,
@@ -348,21 +458,28 @@ def _park(run: dict, payload: dict) -> None:
         artifact_node=gate["artifact_node"],
         **{"gap_questions": [], **extras},
     )
-    _persist(run)
-    _log_run(run, "gate_opened", gate=gate["gate"])
 
 
 def _await_answer(run: dict) -> dict | None:
     """Block for the UI's answer to the currently open run["gate"]. None if
-    the run was superseded (aborted) while waiting."""
+    the run was superseded or stopped while waiting.
+
+    `final_accepted` is set by routes/runs.answer_gate under run["lock"], the
+    lock stop() and start() take to abort, so an accepted final review and an
+    abort are ordered: whichever came first wins, and an approve that was
+    answered 200 is never thrown away by a later abort (#145.2)."""
     gate = run["gate"]
     run["gate_event"].wait()
     run["gate_event"].clear()
     run["gate"] = None
-    if run["aborted"]:
+    answer = run["gate_answer"]
+    if answer is None or _stop_now(run):
         return None
 
-    answer = run["gate_answer"]
+    if gate["gate"] == FINAL_GATE and answer["decision"] in _FINAL_ACCEPTING:
+        # Normally already set by answer_gate; kept for a caller that sets
+        # gate_answer directly.
+        run["final_accepted"] = True
     emit(
         run,
         "gate_done",
@@ -373,10 +490,21 @@ def _await_answer(run: dict) -> dict | None:
         gap_answers=answer.get("gap_answers") or {},
         # A flag, not the text: the edited CV arrives once, as document_edited.
         edited=bool((answer.get("edited_payload") or {}).get("content")),
+        **_honoured(gate, answer["decision"]),
     )
     # The decision only, never the typed feedback/gap_answers/edited text -
     # backend/bugs.md "2026-10-09 (design)" §5's content rule for this kind.
-    _log_run(run, "gate_decided", gate=gate["gate"], decision=answer["decision"])
+    _log_run(run, "gate_decided", actor=gate.get("answered_by") or "account",
+             gate=gate["gate"], decision=answer["decision"])
+    # On disk now (#143.1): a restart before the next gate otherwise left the
+    # trail ending on gate_wait, read as "interrupted" with a 409 on Resume.
+    # A failed write must not stop the answer reaching the graph: an approved CV
+    # would be lost. The next save writes the whole trail (DEC-425).
+    try:
+        _persist(run)
+    except Exception as exc:
+        log.error("run %s: the answer to %s could not be saved to its log: %s", run.get("id"),
+                  gate["gate"], type(exc).__name__)
     return answer
 
 
@@ -392,6 +520,44 @@ def _wait_for_gate(run: dict, payload: dict) -> dict | None:
 _PAYLOAD_NOT_PASSED = {"gate", "field", "value", "type", "ts", "node", "title", "artifact_node"}
 
 
+log = logging.getLogger("backend")
+
+# Exception class name -> the plain sentence a user sees on `run_error.message`
+# (backend/bugs.md B2, DEC-254). Matched by name along the MRO, so the worker
+# imports nothing from agents/ for it. The raw text never leaves the server:
+# it goes to the server log with its traceback, and to the admin-only
+# `error_detail` field of the log plane.
+_USER_MESSAGES = (
+    ("QuotaExhaustedError", "The AI provider's quota is used up for now. Try again later."),
+    ("RateLimitedError", "The AI provider is limiting requests right now. Try again in a minute."),
+    ("ProviderUnavailable", "The AI provider could not be reached. Try again shortly."),
+    ("EmptyOutputError", "A step got an empty or cut-off answer from the model. Try again."),
+    ("GraphRecursionError", "The run went round its review loop too many times and was stopped."),
+    ("FileNotFoundError", "A file this run needs is missing. If it was your CV, add it again and start a new run."),
+)
+_GENERIC_MESSAGE = "A step failed. The details are in the server log."
+
+
+def user_message(exc: BaseException) -> str:
+    """A plain sentence for a run failure: no provider body, path or request text."""
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    for name, message in _USER_MESSAGES:
+        if name in names:
+            return message
+    return _GENERIC_MESSAGE
+
+
+def _begin_closing(run: dict) -> bool:
+    """Claim the end of the run before `_close`, under the lock stop() aborts
+    under, so a stop either ends the run or is told it is too late (DEC-425).
+    False if the run was stopped first."""
+    with run.get("lock") or nullcontext():
+        if _stop_now(run) and not run.get("closing"):
+            return False
+        run["closing"] = True
+        return True
+
+
 def _close(run: dict, graph, cfg: dict) -> dict:
     """After the graph ends: gate 4's outcome, the saved CV, the learning record
     (utils/final_review.close_run). A failure here is reported on run_done, never
@@ -400,10 +566,24 @@ def _close(run: dict, graph, cfg: dict) -> dict:
         from utils.final_review import close_run
 
         values = graph.get_state(cfg).values
-        return {"final": close_run(values, owner=run["owner"], run_id=run["id"],
-                                   live=run["mode"] == "live")}
+        # Safe a second time, after a restart between this and `run_done`: it
+        # replaces the saved CV and adds only the missing learning rows (DEC-518).
+        final = close_run(values, owner=run["owner"], run_id=run["id"], live=run["mode"] == "live")
+        return {"final": final}
     except Exception as exc:
-        return {"final": None, "final_error": f"{type(exc).__name__}: {exc}"}
+        # Class name only on the wire (B2): the text can name paths or quote
+        # provider bodies. The whole of it goes to the server log.
+        log.exception("run %s: closing the run failed", run.get("id"))
+        return {"final": None, "final_error": type(exc).__name__}
+
+
+def _emit_stopped(run: dict) -> None:
+    """End the trail of an aborted run. `stop_reason` is set only by
+    registry.stop (DEC-294); without it the abort came from a newer run of the
+    same owner."""
+    stopped = run.get("stop_reason")
+    emit(run, "run_stopped", reason=stopped or "superseded by a new run")
+    _log_run(run, "run_stopped", reason="stopped" if stopped else "superseded")
 
 
 def _run_loop(run: dict, graph, cfg: dict, stream_input=None, resuming: bool = False) -> None:
@@ -430,16 +610,20 @@ def _run_loop(run: dict, graph, cfg: dict, stream_input=None, resuming: bool = F
             resuming = False
         else:
             payload = _drain(run, graph, stream_input, cfg)
-            if payload is None:
+            if payload is _ABORTED:
+                answer = None
+            elif payload is None and not _begin_closing(run):
+                answer = None
+            elif payload is None:
                 result = _close(run, graph, cfg)
                 emit(run, "run_done", **result)
                 review = ((result.get("final") or {}).get("review")) or {}
                 _log_run(run, "run_done", approved=review.get("approved"))
                 return
-            answer = _wait_for_gate(run, payload)
+            else:
+                answer = _wait_for_gate(run, payload)
         if answer is None:
-            emit(run, "run_stopped", reason="superseded by a new run")
-            _log_run(run, "run_stopped", reason="superseded")
+            _emit_stopped(run)
             return
         stream_input = Command(resume=answer)
 
@@ -448,7 +632,9 @@ def _drive(run: dict, on_finish, body) -> None:
     """Shared setup/teardown for both a fresh run and a resumed one: per-run
     fake-LLM scoping, graph/checkpointer lifecycle, error surfacing that
     still saves whatever CV gate 4 already approved, and on_finish."""
-    config.set_fake_llm(run["mode"] == "offline")
+    # Real models only for exactly "live": a resumed log whose `mode` is missing
+    # or damaged runs offline, never paid (DEC-355).
+    config.set_fake_llm(run["mode"] != "live")
     checkpointer = graph = cfg = None
     # The agent that has a node_start but hasn't sent its update yet. Set and
     # cleared in _drain_stream; a resumed run starts at a gate, so None.
@@ -466,6 +652,12 @@ def _drive(run: dict, on_finish, body) -> None:
         # run_error, not run on silently with the shared, everyone's-data scope
         # this exists to end, and not die as a thread the UI waits on forever.
         config.set_profile_id(run["owner"])
+        # Lets a stop end a wait between two tries of a model call (#146.3,
+        # DEC-506). `_stop_now`, not `aborted`: past an accepted final review
+        # the run must still finish and save. Same carrier as the two above.
+        from agents.base import set_cancel_check
+
+        set_cancel_check(lambda: _stop_now(run))
         graph, checkpointer = _build_graph()
         # The run id is the thread_id, so a paused run is resumable by id — the
         # same contract scripts/run_gated_graph.py drives from the CLI.
@@ -476,7 +668,20 @@ def _drive(run: dict, on_finish, body) -> None:
         # one (Supervisor, a gate, graph build) - frontend used to infer it from
         # whichever step was left "working" (backend/bugs.md "2026-10-14
         # (frontend, Rounds 27-42)" A2).
-        fields = {"error": f"{type(exc).__name__}: {exc}", "node": run.get("in_flight")}
+        # `message` (B2, DEC-254): a plain sentence, the only text a user sees.
+        # `error` keeps its key for old clients but carries the class name
+        # only; the raw text goes to the server log (with traceback) and the
+        # admin-only `error_detail` in the log plane.
+        log.exception("run %s failed at %s", run.get("id"), run.get("in_flight"))
+        if not _begin_closing(run):
+            # Already told to stop when the step failed, e.g. on the last try of
+            # a model call: the user asked for the end, so it is not a failure
+            # (DEC-412). Nothing is approved here, so there is no CV to save.
+            _emit_stopped(run)
+            return
+        raw = f"{type(exc).__name__}: {exc}"[:2000]
+        fields = {"message": user_message(exc), "error": type(exc).__name__,
+                  "node": run.get("in_flight")}
         if graph is not None and cfg is not None:
             # A step after gate 4 (evaluation) raising must not lose the CV
             # the human already approved or edited - it's already sitting in
@@ -488,16 +693,25 @@ def _drive(run: dict, on_finish, body) -> None:
             # this can't mask the original error.
             fields.update(_close(run, graph, cfg))
         emit(run, "run_error", **fields)
-        _log_run(run, "run_error", error=fields.get("error", ""), node=fields["node"])
+        _log_run(run, "run_error", message=fields["message"], error=fields["error"],
+                 error_detail=raw, node=fields["node"])
     finally:
-        run["done"] = True
         if checkpointer is not None:
             try:
                 checkpointer.conn.close()
             except Exception:
                 pass  # closing a spent connection must not mask a run error
-        if on_finish is not None:
-            on_finish(run)
+        # The final log is saved BEFORE `done` is set, under run["lock"] (the
+        # lock registry.stop checks under): a stop that sees `done` finds the
+        # real end event on disk, never the older log it would then append
+        # run_stopped to and answer "stopped" for a run that finished (#145.7).
+        with run.get("lock") or nullcontext():
+            run["gate"] = None      # one can still be open if the run failed at it (DEC-425)
+            try:
+                if on_finish is not None:
+                    on_finish(run)
+            finally:
+                run["done"] = True
 
 
 def run_worker(run: dict, on_finish=None) -> None:
@@ -527,7 +741,49 @@ def run_worker(run: dict, on_finish=None) -> None:
     # flag, so this event is safe to persist and replay (design.md "Privacy").
     emit(run, "run_started", cv=run.get("cv"), sample=bool(run.get("sample_cv")))
     _log_run(run, "run_started", mode=run["mode"])
+    # Persist now, before any node runs (bugs.md "2026-10-15 (frontend,
+    # Round 43)" A1). The log was only written at a gate and at the end, so a
+    # restart during jd_analysis or profile - the first ~4 LLM calls, before
+    # gate 1 - left no file at all: the allowance was already spent, the run
+    # vanished from GET /runs, and nobody could see it to explain or refund it.
+    # With this write it stays listed; registry.list_for marks it `lost`.
+    try:
+        _persist(run)
+    except Exception as exc:
+        # Without this the thread dies with `done` unset, and the run holds the
+        # account's slot and blocks deleting its CV until a restart.
+        log.error("run %s: its first log could not be saved: %s", run.get("id"), type(exc).__name__)
+        emit(run, "run_error", message=user_message(exc), error=type(exc).__name__, node=None)
+        _log_run(run, "run_error", message=user_message(exc), error=type(exc).__name__,
+                 error_detail=f"{type(exc).__name__}: {exc}"[:2000], node=None)
+        with run.get("lock") or nullcontext():
+            run["done"] = True
+        return
+    # The superseded run of the same owner gets up to 15 s to exit before this
+    # one's graph starts (DEC-354): waited here, on this thread, so start()
+    # returns at once and never holds the owner's lock through it.
+    previous = run.pop("after_thread", None)
+    if previous is not None:
+        previous.join(timeout=SUPERSEDE_WAIT_SECONDS)
+    if _stop_now(run):
+        # Stopped (or itself superseded) while it waited: no graph, no step.
+        _stop_before_start(run, on_finish)
+        return
     _drive(run, on_finish, body)
+
+
+SUPERSEDE_WAIT_SECONDS = 15
+
+
+def _stop_before_start(run: dict, on_finish) -> None:
+    """End a run that was aborted before its graph started."""
+    _emit_stopped(run)
+    with run.get("lock") or nullcontext():
+        try:
+            if on_finish is not None:
+                on_finish(run)
+        finally:
+            run["done"] = True
 
 
 def run_worker_resume(run: dict, on_finish=None) -> None:
@@ -542,6 +798,18 @@ def run_worker_resume(run: dict, on_finish=None) -> None:
 
     def body(graph, cfg):
         _run_loop(run, graph, cfg, resuming=True)
+
+    _drive(run, on_finish, body)
+
+
+def run_worker_finish(run: dict, on_finish=None) -> None:
+    """Finish a run whose final review was accepted when its process died
+    (#145.3): continue the graph from its checkpoint (`None` input is a
+    resume to LangGraph) to the end, then _close saves the approved CV and
+    run_done carries it. `final_accepted` is set, so an abort is ignored."""
+
+    def body(graph, cfg):
+        _run_loop(run, graph, cfg, stream_input=None)
 
     _drive(run, on_finish, body)
 

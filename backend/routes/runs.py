@@ -1,9 +1,13 @@
 """
 Pipeline runs: start, stream, answer a gate, browse the audit trail.
 
-Every route here is ownership-checked. `POST /runs` also spends one run off the
-caller's allowance — and must return exactly 403 when exhausted, which is the
-status the frontend special-cases into "No runs remaining on your token".
+Every route here is ownership-checked. A demo ("offline") run is free,
+up to `demo_limit.STARTS_PER_HOUR` starts an hour per account, then 429 (DEC-409); a live run
+by a non-admin spends one run off their allowance (DEC-299) — exactly 403 when
+exhausted, which is the status the frontend special-cases into "No runs remaining
+on your token". While live runs are admin only (DEC-355) a non-admin's live start
+is refused first, also a 403, so nobody spends a run today; only `detail` tells
+the two apart.
 
 `start_run` depends on `Caller` (`backend/deps.py`) for `profile_id`/`role`,
 alongside `Identity` for `token_id` alone — the allowance counter is the
@@ -18,20 +22,28 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import APIRouter, Header, HTTPException
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, StringConstraints
 from typing import Annotated, Literal
 
 import config
-from backend import cv_store, logplane
-from backend.auth import store
-from backend.deps import Caller, Identity, ScopeError, contained_path, identity_from_query_token
-from backend.runs import registry
+from backend import admin_reads, cv_store, logplane
+from backend.auth import store, tickets, user_accounts
+from backend.deps import (Caller, Identity, ScopeError, audit_actor, bearer_of, contained_path,
+                          identity_from_query_token, stream_token_query_allowed)
+from backend.runs import demo_limit, registry
+
+log = logging.getLogger("backend")
 
 router = APIRouter(prefix="/runs")
+
+DEMO_LIMIT = (f"You have started {demo_limit.STARTS_PER_HOUR} demo runs in the last hour. "
+              "Try again later.")
 
 
 class RunRequest(BaseModel):
@@ -67,6 +79,33 @@ GapKey = Annotated[str, StringConstraints(min_length=1, max_length=200)]
 GapText = Annotated[str, StringConstraints(max_length=2000)]
 
 
+def _gap_key(text: str) -> str:
+    """How two spellings of one gap question compare: whitespace collapsed,
+    lower-cased. The same rule as the gate's own `utils/human_gate._key`
+    (owner_decisions T30, DEC-298)."""
+    return " ".join(text.split()).lower()
+
+
+def _scoped_gap_answers(gap_answers: dict[str, str], questions: list[dict]) -> dict[str, str]:
+    """Gate-2 answers keyed by the exact asked text, blanks dropped.
+
+    A1 (T30): a key that differs from an asked question only in spacing or case
+    is accepted and rewritten to the asked text, as the gate does; any other
+    key is still a 422. A2 (T31): a blank answer is a skipped question -
+    `profile.enrich` drops it anyway - so it is not stored or echoed."""
+    asked = {_gap_key(q.get("requirement") or ""): q.get("requirement") for q in questions}
+    kept, unknown = {}, []
+    for key, text in gap_answers.items():
+        canonical = asked.get(_gap_key(key))
+        if not canonical:
+            unknown.append(key)
+        elif text.strip():
+            kept[canonical] = text
+    if unknown:
+        raise HTTPException(422, f"Unknown gap_answers key(s): {sorted(unknown)}")
+    return kept
+
+
 class GateAnswer(BaseModel):
     # Literal: an unknown decision string ("aprove", "cancel") must 422, not
     # silently count as approval — only "reject" was ever checked downstream.
@@ -97,6 +136,7 @@ class GateAnswer(BaseModel):
 
 FINAL_GATE = "gate4_document"
 GAP_GATE = "gate2_evidence"
+LIVE_ADMIN_ONLY = "Live runs are limited to admins for now."
 
 
 def _live_key_problem() -> str | None:
@@ -135,6 +175,14 @@ def _live_key_problem() -> str | None:
 @router.post("")
 def start_run(req: RunRequest, identity: Identity, scope: Caller):
     if req.mode == "live":
+        # Live runs cost real money: admins only for now (owner decision
+        # 2026-12-16, context/owner_decisions.md C6; DEC-355). First, so a user
+        # gets the real reason and not a server-setup 400, and before anything
+        # is spent. 403, never 401: a 401 would log the user out. Starting only:
+        # a live run a user already has can still be answered, resumed and
+        # stopped.
+        if scope.role != "admin":
+            raise HTTPException(403, LIVE_ADMIN_ONLY)
         problem = _live_key_problem()
         if problem is not None:
             raise HTTPException(400, problem)
@@ -151,32 +199,38 @@ def start_run(req: RunRequest, identity: Identity, scope: Caller):
     # that one purpose rather than folded into `scope`.
     owner = scope.profile_id
     token_id = identity["token_id"]
-    resolved = cv_store.resolve_path(owner)
-    if resolved is not None:
-        cv_path, cv_info, sample_cv = str(resolved[0]), resolved[1], False
-    elif scope.role == "admin":
-        cv_path, cv_info, sample_cv = str(config.CV_DEFAULT_PATH), None, True
-    else:
-        raise HTTPException(409, "Add your CV to start a run.")
-
-    # The file has to be there before an allowance is spent (bugs_audit_fixed.md
-    # #42): cv_link is the sixth node, so a missing CV surfaced only after
-    # jd_analysis, gate 1, profile, gate 2, profile_enrich and matching had run
-    # - four LLM calls and two answered gates - as a run_error, and refund_run
-    # covers failure to *start* only. 503, never 401/403: nothing is wrong with
-    # the caller or their token, the server is missing a file it needs.
-    # resolve_path already checks the owner's own upload, so in practice this
-    # catches the admin's shared sample CV, which is git-ignored and absent on a
-    # fresh clone.
-    if not Path(cv_path).is_file():
-        raise HTTPException(503, "No CV is configured on the server.")
-
     # Serialises this owner's starts only (bugs.md 2026-10-09 "Round 8-10"
     # #4): two concurrent POSTs could otherwise both find no in-flight run,
     # both consume an allowance, and both start a worker - the second
     # overwrites the owner's active-run slot, orphaning the first at its
     # first gate. Other owners are never blocked by this lock.
     with registry.owner_lock(owner):
+        if user_accounts.is_closing(owner):
+            # Signed in before its account's delete began (DEC-402).
+            raise HTTPException(409, user_accounts.CLOSING)
+        # The CV is resolved INSIDE the owner lock (D2, DEC-253): DELETE
+        # /profile/cv takes the same lock, so a CV cannot be deleted between
+        # being resolved here and the run being registered as using it.
+        resolved = cv_store.resolve_path(owner)
+        if resolved is not None:
+            cv_path, cv_info, sample_cv = str(resolved[0]), resolved[1], False
+        elif scope.role == "admin":
+            cv_path, cv_info, sample_cv = str(config.CV_DEFAULT_PATH), None, True
+        else:
+            raise HTTPException(409, "Add your CV to start a run.")
+
+        # The file has to be there before an allowance is spent (bugs_audit_fixed.md
+        # #42): cv_link is the sixth node, so a missing CV surfaced only after
+        # jd_analysis, gate 1, profile, gate 2, profile_enrich and matching had run
+        # - four LLM calls and two answered gates - as a run_error, and refund_run
+        # covers failure to *start* only. 503, never 401/403: nothing is wrong with
+        # the caller or their token, the server is missing a file it needs.
+        # resolve_path already checks the owner's own upload, so in practice this
+        # catches the admin's shared sample CV, which is git-ignored and absent on a
+        # fresh clone.
+        if not Path(cv_path).is_file():
+            raise HTTPException(503, "No CV is configured on the server.")
+
         if req.client_request_id:
             existing = registry.seen(owner, req.client_request_id)
             if existing is not None:
@@ -184,21 +238,38 @@ def start_run(req: RunRequest, identity: Identity, scope: Caller):
                 # run rather than spending a second allowance.
                 return {"run_id": existing, "cv": cv_info, "sample": sample_cv}
 
-        # Every run costs one, offline or live. 403 exactly — a 401 here
+        # After the retry answer above, so resending a start that worked is never
+        # refused; before `registry.start`, which would end the open run. The
+        # admin is limited too: a demo costs the server the same (DEC-409).
+        demo = req.mode == "offline"
+        wait = demo_limit.wait_seconds(owner) if demo else 0
+        if wait:
+            return JSONResponse(status_code=429, content={"detail": DEMO_LIMIT, "retry_after": wait},
+                                headers={"Retry-After": str(wait)})
+
+        # Only a live run costs one: a demo run calls no paid model and is free
+        # (owner decision 2026-12-16, context/owner_decisions.md C6; DEC-299).
+        # With live admin only (above) nobody spends today; the spend and the
+        # refund stay for when live opens to users. 403 exactly — a 401 here
         # would log the user out of the app instead of just refusing the run.
-        spent = scope.role != "admin"
+        spent = req.mode == "live" and scope.role != "admin"
         if spent and not store.consume_run(token_id):
+            # The frontend matches this exact text: don't reword it alone.
             raise HTTPException(403, "No runs remaining")
 
         try:
             run = registry.start(req.job_description, req.mode, req.pace_seconds, identity,
-                                  cv_path=cv_path, cv_info=cv_info, sample_cv=sample_cv)
+                                  cv_path=cv_path, cv_info=cv_info, sample_cv=sample_cv,
+                                  client_request_id=req.client_request_id)
         except Exception:
-            # Nothing ran, so nothing should have been charged.
+            # Nothing ran, so nothing should have been charged. To the
+            # account's live token if this one was reissued meanwhile (#145.9).
             if spent:
                 store.refund_run(token_id)
                 logplane.write("run", event="allowance_refunded", actor="account", profile_id=owner)
             raise
+        if demo:
+            demo_limit.record(owner)
         registry.remember(owner, req.client_request_id, run["id"])
         if spent:
             logplane.write("run", event="allowance_spent", actor="account",
@@ -207,15 +278,33 @@ def start_run(req: RunRequest, identity: Identity, scope: Caller):
 
 
 @router.get("")
-def list_runs(identity: Identity):
-    return {"runs": registry.list_for(identity)}
+def list_runs(identity: Identity, mine: bool = False,
+              authorization: Annotated[str | None, Header()] = None):
+    """Rows carry `mine` (Frontend ask, `bugs_audit_fixed.md` #133 item 6): an
+    admin sees every account's runs, and the page must not call another
+    account's review "yours".
+
+    A row holds the start of the job description and the CV's file name, so an
+    admin's list with other accounts' rows is recorded: one line naming no
+    account, as the page re-reads it on every visit (DEC-400, T36).
+
+    `?mine=1`: the caller's own rows only, so nothing is recorded and a failed
+    audit line cannot hide an admin's own runs (Frontend ask, review of P3)."""
+    runs = registry.list_for(identity, with_mine=True)
+    if mine:
+        return {"runs": [r for r in runs if r.get("mine")]}
+    if any(not r.get("mine") for r in runs):
+        admin_reads.record_once(identity, authorization, [None], "run_list")
+    return {"runs": runs}
 
 
 @router.post("/{run_id}/resume")
-def resume_run(run_id: str, identity: Identity):
+def resume_run(run_id: str, identity: Identity,
+               authorization: Annotated[str | None, Header()] = None):
     """Pick a run back up after a server restart lost its in-memory worker
     while it sat parked at a gate (backend/bugs.md "gate 4" §7). Never spends
-    a run - the allowance was already charged when this run first started.
+    a run - a live run was already charged when it first started, and a demo
+    run is free (DEC-299).
 
     A 403 here is already covered by app.py's global "every 403 is audited"
     handler, so only the success path gets its own logplane write, same as
@@ -229,30 +318,154 @@ def resume_run(run_id: str, identity: Identity):
         raise HTTPException(403, "Not your run")
     except RuntimeError as exc:
         raise HTTPException(409, str(exc))
-    logplane.write("audit", event="run_resumed", actor="account",
-                    profile_id=identity["profile_id"], run_id=run_id)
+    # About the run's owner, by the verified caller (B8): an admin resuming
+    # someone's run is named, and the owner sees it in /logs/mine.
+    logplane.write("audit", event="run_resumed", actor=audit_actor(identity, authorization),
+                    profile_id=run.get("owner") or identity["profile_id"], run_id=run_id)
     return {"run_id": run["id"]}
 
 
+@router.post("/{run_id}/stop")
+def stop_run(run_id: str, identity: Identity,
+             authorization: Annotated[str | None, Header()] = None):
+    """End a run on request (DEC-294). Owner or admin; never refunds a run
+    (owner decision C13). `stopping`: a worker holds it and ends it at its
+    next step or at once if parked (watch the stream for `run_stopped`);
+    `stopped`: no worker held it and its log now ends with `run_stopped`.
+    404 unknown, 403 not yours, 409 already ended or saving its
+    approved CV (DEC-295)."""
+    try:
+        result = registry.stop(run_id, identity)
+    except KeyError:
+        raise HTTPException(404, "Unknown run")
+    except PermissionError:
+        raise HTTPException(403, "Not your run")
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc))
+    # About the run's owner, by the verified caller (B8), as run_resumed is.
+    logplane.write("audit", event="run_stop_requested", actor=audit_actor(identity, authorization),
+                    profile_id=result["owner"], run_id=run_id)
+    return {"run_id": run_id, "status": result["status"]}
+
+
 SSE_KEEPALIVE_SECONDS = 10.0
+# How often an open stream re-checks the credential it was opened with. Without
+# it a stream outlived its token: revoked, expired, or an admin session ended by
+# a password reset (A8) kept receiving gate payloads and CV text for as long as
+# the run lasted (review 2026-11-22, DEC-220). One indexed read per interval.
+STREAM_RECHECK_SECONDS = 15.0
 
 
-@router.get("/{run_id}/events")
-async def run_events(run_id: str, token: str | None = None):
-    """SSE. EventSource cannot set headers, so this one route takes ?token=."""
-    identity = identity_from_query_token(token)
+_UNAUTHENTICATED = "Invalid or missing access token"   # byte-identical to deps.py (DEC-205)
+
+
+@router.post("/{run_id}/stream-ticket")
+def stream_ticket(run_id: str, identity: Identity,
+                  authorization: Annotated[str | None, Header()] = None):
+    """B6. A single-use, 60 s ticket that opens THIS run's stream once, so the
+    long-lived credential never rides in a URL (`auth/tickets.py`, DEC-242).
+    Same ownership rule as the stream: no such run 404, not yours 403.
+    An admin opening another account's run is recorded here, or refused with a
+    503 (DEC-400): a browser cannot read why its stream was refused."""
     run = registry.get(run_id)
     if not run:
         raise HTTPException(404, "Unknown run")
     if not registry.owns(run, identity):
         raise HTTPException(403, "Not your run")
+    try:
+        raw, ttl = tickets.mint(bearer_of(authorization), run_id)
+    except tickets.TooMany as exc:
+        # 429, never 401/403: the credential is fine, the client is looping.
+        return JSONResponse(status_code=429,
+                            content={"detail": "Too many attempts. Try again later.",
+                                     "retry_after": exc.retry_after},
+                            headers={"Retry-After": str(exc.retry_after)})
+    # After the mint, so a throttled client writes no line; before the ticket is
+    # handed over, so a failed line gives nothing away (the ticket just expires).
+    admin_reads.record(identity, authorization, run.get("owner"), "run", run_id)
+    return {"ticket": raw, "expires_in": ttl}
+
+
+def _stream_credential(run_id: str, authorization: str | None,
+                       ticket: str | None, token: str | None) -> str | None:
+    """Which credential opens this stream, in order: the Authorization header
+    (scripts, curl), a ticket (the browser), and `?token=` only while the
+    transition flag is on. A bad ticket never falls through to `?token=`."""
+    header = bearer_of(authorization)
+    if header:
+        return header
+    if ticket is not None:
+        return tickets.redeem(ticket, run_id)
+    if token is not None and stream_token_query_allowed():
+        return token
+    return None
+
+
+@router.get("/{run_id}/events")
+async def run_events(run_id: str, ticket: str | None = None, token: str | None = None,
+                     authorization: Annotated[str | None, Header()] = None):
+    """SSE. EventSource cannot set headers, so the browser opens this with
+    `?ticket=` from `POST /runs/{id}/stream-ticket`; scripts may send the
+    header. `?token=` works only while `STREAM_ALLOW_TOKEN_QUERY` is on (B6).
+    Every refusal is the one generic 401: a used ticket reads like a bad token."""
+    # A ticket's open was recorded when it was minted (stream_ticket).
+    by_ticket = ticket is not None and bearer_of(authorization) is None
+    token = _stream_credential(run_id, authorization, ticket, token)
+    if not token:
+        raise HTTPException(401, _UNAUTHENTICATED)
+    # On a worker thread, not the event loop: resolving a token is SQLite work
+    # (an admin-session lookup, the token lookup, and every 5 minutes a
+    # BEGIN IMMEDIATE for last_used_at, with a 15 s busy timeout). This route
+    # is the one async auth door, and EventSource reconnects hit it often; a
+    # blocked call here would stall every other request (review 2026-11-19).
+    # A ticket's credential is re-resolved here too: one revoked or logged out
+    # inside the ticket's 60 s opens nothing (B6 §10.4).
+    identity = await run_in_threadpool(identity_from_query_token, token)
+    run = registry.get(run_id)
+    if not run:
+        raise HTTPException(404, "Unknown run")
+    if not registry.owns(run, identity):
+        raise HTTPException(403, "Not your run")
+    if not by_ticket:
+        # Off the event loop: it writes a file.
+        await run_in_threadpool(admin_reads.record, identity, f"Bearer {token}",
+                                run.get("owner"), "run", run_id)
+
+    opened_as = identity["profile_id"]
+
+    async def still_allowed() -> bool:
+        """The stream's credential still resolves to the same account. Any
+        failure to check (a damaged auth store) closes the stream: fail closed."""
+        try:
+            record = await run_in_threadpool(store.resolve_token, token)
+        except Exception as exc:
+            # Fail closed, but say why: otherwise an auth-store outage cutting
+            # every stream looks like ordinary disconnects.
+            log.warning("run %s: stream closed, credential re-check failed: %s", run_id, exc)
+            return False
+        return record is not None and store.identity_of(record)["profile_id"] == opened_as
 
     async def stream():
         i = 0
         loop = asyncio.get_running_loop()
         last_sent = loop.time()
+        last_checked = loop.time()
         while True:
+            if loop.time() - last_checked >= STREAM_RECHECK_SECONDS:
+                if not await still_allowed():
+                    # Just end it. EventSource reconnects, and the reconnect
+                    # gets the same 401 as any dead credential (identical body,
+                    # DEC-205), which the frontend already handles.
+                    break
+                last_checked = loop.time()
             while i < len(run["events"]):
+                # Also inside the backlog: a client that stopped reading parks
+                # this generator on a send; when it resumes, the re-check must
+                # still run before events appended after a revoke go out.
+                if loop.time() - last_checked >= STREAM_RECHECK_SECONDS:
+                    if not await still_allowed():
+                        return
+                    last_checked = loop.time()
                 yield f"data: {json.dumps(run['events'][i])}\n\n"
                 i += 1
                 last_sent = loop.time()
@@ -270,12 +483,14 @@ async def run_events(run_id: str, token: str | None = None):
 
 
 @router.post("/{run_id}/gate")
-def answer_gate(run_id: str, answer: GateAnswer, identity: Identity):
+def answer_gate(run_id: str, answer: GateAnswer, identity: Identity,
+                authorization: Annotated[str | None, Header()] = None):
     run = registry.get(run_id)
     if not run:
         raise HTTPException(404, "Unknown run")
     if not registry.owns(run, identity):
         raise HTTPException(403, "Not your run")
+    actor = audit_actor(identity, authorization)
     # Two POSTs can otherwise both pass "a gate is open": one arriving between
     # the other's write and the worker's resume would silently overwrite the
     # first answer, and at the final gate a reject in one tab could override
@@ -287,12 +502,20 @@ def answer_gate(run_id: str, answer: GateAnswer, identity: Identity):
         open_gate = run["gate"]   # read once: the worker clears it the moment it resumes
         if not open_gate:
             raise HTTPException(409, "No gate is waiting on this run")
+        if registry.ending(run):
+            # It failed with this review open; nobody will read an answer (DEC-425).
+            raise HTTPException(409, "This run has already ended")
+        if run.get("aborted"):
+            # Stopped or superseded, but the worker has not woken yet: an
+            # answer accepted now would be dropped (#145.2).
+            raise HTTPException(409, "This run was stopped")
         if open_gate.get("answered"):
             raise HTTPException(409, "This review was already answered")
         if answer.gate is not None and answer.gate != open_gate["gate"]:
             raise HTTPException(409, "This review is no longer open - the run has moved on")
         if answer.edited_content is not None and (open_gate["gate"] != FINAL_GATE or answer.decision != "edit"):
             raise HTTPException(422, "edited_content is only accepted with an 'edit' at the final review")
+        gap_answers = {}
         if answer.gap_answers:
             # Nothing server-side held this line until now: the frontend only
             # ever sends gap_answers at gate 2, but a client that doesn't
@@ -302,10 +525,7 @@ def answer_gate(run_id: str, answer: GateAnswer, identity: Identity):
             # 2026-10-09 "Round 8-10" #1b).
             if open_gate["gate"] != GAP_GATE:
                 raise HTTPException(422, "gap_answers are only accepted at the evidence-gap gate")
-            known = {q.get("requirement") for q in open_gate.get("gap_questions", [])}
-            unknown = sorted(set(answer.gap_answers) - known)
-            if unknown:
-                raise HTTPException(422, f"Unknown gap_answers key(s): {unknown}")
+            gap_answers = _scoped_gap_answers(answer.gap_answers, open_gate.get("gap_questions", []))
         run["gate_answer"] = {
             "decision": answer.decision,
             "feedback": answer.feedback,
@@ -314,12 +534,24 @@ def answer_gate(run_id: str, answer: GateAnswer, identity: Identity):
             # the graph stores whatever it's handed regardless of decision
             # (bugs.md #1c). The frontend already sends {} on reject for this
             # reason, but that rule shouldn't live in only one client.
-            "gap_answers": {} if answer.decision == "reject" else answer.gap_answers,
+            "gap_answers": {} if answer.decision == "reject" else gap_answers,
         }
         if answer.edited_content is not None:
             run["gate_answer"]["edited_payload"] = {"content": answer.edited_content}
+        if open_gate["gate"] == FINAL_GATE and answer.decision in ("approve", "edit"):
+            # Under run["lock"], the lock stop() and start() abort under: from
+            # here an abort is ignored and the approved CV is saved (#145.2).
+            run["final_accepted"] = True
+        # On the gate, not in the answer: the answer goes into the graph's state.
+        open_gate["answered_by"] = actor
         open_gate["answered"] = True
+        gate_name = open_gate["gate"]
     run["gate_event"].set()
+    if actor != "account":
+        # A user's own answer is in the run log (`gate_decided`). An admin's is
+        # audited too, under the run's owner, as a stop or resume is (DEC-414).
+        logplane.write("audit", event="review_answered", actor=actor, profile_id=run["owner"],
+                       run_id=run_id, fields={"gate": gate_name, "decision": answer.decision})
     return {"ok": True}
 
 
@@ -327,6 +559,7 @@ _EXPORT_TYPES = {"md": "text/markdown; charset=utf-8", "txt": "text/plain; chars
 
 
 def _audit_document(event: str, owner: str | None, identity: dict, run_id: str,
+                    authorization: str | None = None, critical: bool = False,
                     **fields) -> None:
     """Audit a saved-document action against the document's OWNER, never the
     caller (bugs_audit_fixed.md #68 item 4).
@@ -340,7 +573,8 @@ def _audit_document(event: str, owner: str | None, identity: dict, run_id: str,
     to answer.
 
     `actor` follows the split `routes/admin.py` already uses for
-    `admin_data_access`: "admin" when the caller is not the owner, so the
+    `admin_data_access`: the named admin (`admin:<name>`, B8) when the caller
+    is not the owner, so the
     entry doesn't claim the account did it to itself. One helper for both
     call sites on purpose - two independently-written `logplane.write` calls
     with the same attribution rule is how the three `AGENTS`/`GATES`/
@@ -352,14 +586,21 @@ def _audit_document(event: str, owner: str | None, identity: dict, run_id: str,
     carries a `token_id` there rather than a `profile_id`; that is the same
     string `owns()` itself decides ownership by, so this stays consistent
     with it either way.
+
+    `critical`: a failed write raises instead of being swallowed.
     """
+    # B8 (S13): the admin is named (`deps.audit_actor`), not a bare "admin".
+    # Every admin shares one profile_id, so "owner == caller" cannot tell one
+    # admin from another: the actor comes from the credential every time
+    # (a user only gets here on their own run, and reads "account").
     logplane.write("audit", event=event,
-                   actor="account" if owner == identity.get("profile_id") else "admin",
-                   profile_id=owner, run_id=run_id, fields=fields or None)
+                   actor=audit_actor(identity, authorization),
+                   profile_id=owner, run_id=run_id, fields=fields or None, critical=critical)
 
 
 @router.get("/{run_id}/document")
-def download_document(run_id: str, identity: Identity, fmt: Literal["md", "txt"] = "md"):
+def download_document(run_id: str, identity: Identity, fmt: Literal["md", "txt"] = "md",
+                      authorization: Annotated[str | None, Header()] = None):
     """The CV this run saved at its final review (Stage 0 plan §16), owner-checked.
 
     The file path comes from the run's own run_done (or run_error, if a step
@@ -387,12 +628,22 @@ def download_document(run_id: str, identity: Identity, fmt: Literal["md", "txt"]
         raise HTTPException(404, "The saved document is missing on the server")
     if not path.is_file():
         raise HTTPException(404, "The saved document is missing on the server")
-    _audit_document("document_downloaded", record.get("owner"), identity, run_id, fmt=fmt)
-    return FileResponse(path, media_type=_EXPORT_TYPES[fmt], filename=path.name)
+    # An admin taking another account's CV: no line, no file (DEC-400). An
+    # owner's own download never fails over its log line.
+    foreign = record.get("owner") != identity["profile_id"]
+    try:
+        _audit_document("document_downloaded", record.get("owner"), identity, run_id,
+                        authorization, critical=foreign, fmt=fmt)
+    except Exception as exc:
+        raise HTTPException(503, admin_reads.NOT_RECORDED) from exc
+    # no-store (B11): a CV is personal data; no shared or browser cache keeps it.
+    return FileResponse(path, media_type=_EXPORT_TYPES[fmt], filename=path.name,
+                        headers={"Cache-Control": "no-store"})
 
 
 @router.delete("/{run_id}/document", status_code=204)
-def delete_document(run_id: str, identity: Identity):
+def delete_document(run_id: str, identity: Identity,
+                    authorization: Annotated[str | None, Header()] = None):
     """Delete a run's saved CV, both formats (backend/bugs.md "gate 4" §5c).
     After this, GET .../document 404s the same way it would for a run that
     never saved one - "deleted" and "never existed" are indistinguishable on
@@ -407,14 +658,18 @@ def delete_document(run_id: str, identity: Identity):
         raise HTTPException(403, "Not your run")
     except RuntimeError as exc:
         raise HTTPException(404, str(exc))
-    _audit_document("document_deleted", owner, identity, run_id)
+    _audit_document("document_deleted", owner, identity, run_id, authorization)
 
 
 @router.get("/{run_id}/log")
-def run_log(run_id: str, identity: Identity):
+def run_log(run_id: str, identity: Identity,
+            authorization: Annotated[str | None, Header()] = None):
+    """One run's whole trail: job description, evidence, CV text. An admin
+    opening another account's is recorded first (DEC-400)."""
     data = registry.load_log(run_id)
     if data is None:
         raise HTTPException(404, "Unknown run")
     if not registry.owns(data, identity):
         raise HTTPException(403, "Not your run")
+    admin_reads.record(identity, authorization, data.get("owner"), "run", run_id)
     return data

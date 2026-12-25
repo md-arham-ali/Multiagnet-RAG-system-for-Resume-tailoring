@@ -21,28 +21,28 @@ reaches a filesystem path (`cv_store`'s `CV_UPLOADS_DIR/<profile_id>/`)
 unless it already matched one of the handful of server-generated
 `p-<8hex>` strings this account layer itself minted.
 
-**Deliberately not built here: `GET .../runs`.** `GET /api/runs` already
-shows the admin every run with full content, unaudited
-(`registry.list_for`) — the design's own open decision D-T2 is whether to
-keep that or replace it with an audited, per-account route, and that is a
-product decision for the user, not an assumption to make while building
-this. Scoping it out keeps this route's two additions (profile, CV) from
-quietly deciding D-T2 by default.
+**Not built here: `GET .../runs`.** D-T2 asked whether to keep the admin's
+access to every run through the ordinary routes or replace it. The owner kept
+it and had it audited (2026-12-16, C8): those routes record the same
+`admin_data_access` line through `backend/admin_reads.py` (DEC-400), which
+this module uses too.
 """
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from typing import Annotated
 
-from backend import cv_store, logplane
+from fastapi import APIRouter, Header, HTTPException
+
+from backend import admin_reads, cv_store
 from backend.auth import profiles
-from backend.deps import AdminIdentity, Scope
+from backend.deps import AdminIdentity, Scope, audit_actor
 from backend.routes.profile import visible_entries
 
 router = APIRouter(prefix="/admin/users/{profile_id}")
 
 
-def _opened_vault(profile_id: str, resource: str) -> Scope:
+def _opened_vault(profile_id: str, resource: str, actor: str = "admin") -> Scope:
     """A `Scope` for another account's own vault — `role="user"` always,
     regardless of the caller's own role, since this describes WHOSE data to
     fetch, not who is fetching it (the `AdminIdentity` dependency already
@@ -53,21 +53,19 @@ def _opened_vault(profile_id: str, resource: str) -> Scope:
     display = profiles.display_for(profile_id)
     if display is None:
         raise HTTPException(404, "No such account")
-    try:
-        logplane.write("audit", event="admin_data_access", actor="admin",
-                        profile_id=profile_id, fields={"resource": resource}, critical=True)
-    except Exception:
-        raise HTTPException(503, "Could not record the access audit entry; refusing access")
+    admin_reads.write_access(actor, profile_id, resource)
     return Scope(profile_id=profile_id, role="user")
 
 
 @router.get("/profile")
-def admin_user_profile(profile_id: str, identity: AdminIdentity):
-    scope = _opened_vault(profile_id, "profile")
+def admin_user_profile(profile_id: str, identity: AdminIdentity,
+                       authorization: Annotated[str | None, Header()] = None):
+    scope = _opened_vault(profile_id, "profile", audit_actor(identity, authorization))
     return {"entries": visible_entries(scope)}
 
 
 @router.get("/cv")
-def admin_user_cv(profile_id: str, identity: AdminIdentity):
-    scope = _opened_vault(profile_id, "cv")
+def admin_user_cv(profile_id: str, identity: AdminIdentity,
+                  authorization: Annotated[str | None, Header()] = None):
+    scope = _opened_vault(profile_id, "cv", audit_actor(identity, authorization))
     return {"cv": cv_store.current_summary(scope.profile_id)}
