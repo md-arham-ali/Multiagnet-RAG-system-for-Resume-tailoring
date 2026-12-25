@@ -11,6 +11,9 @@ import os
 import re
 
 from agents.base import structured_call
+from utils.cv_handling.cv_edit import (
+    apply_edits, mask_contact, mask_private, render_markdown, render_without_contact,
+)
 from utils.prompt_loader import all_prompt_versions
 from utils.trace import log
 from state.state import GraphState, Critique, CritiqueItem, Verdict, Stage
@@ -84,7 +87,13 @@ def _fit_text(state: GraphState) -> str:
     for m in fit.matches:
         lines.append(f"- [{m.kind}] {m.requirement}: {m.support.value}"
                      + (f" — {m.justification}" if m.justification else ""))
-    return "\n".join(lines)
+    return _private("\n".join(lines), state)
+
+
+def _private(text: str, state: GraphState) -> str:
+    """Text beside the draft, without the candidate's name and contact details, as the draft
+    is (bugs_audit_fixed.md #155). Always before a cut: half an email is not recognised."""
+    return mask_private(text, state.cv_tree)
 
 
 def _changed_lines_text(state: GraphState) -> str:
@@ -105,9 +114,9 @@ def _changed_lines_text(state: GraphState) -> str:
     for edit in patches.edits[:MAX_CHANGED_LINES]:
         out.append(f"- line {edit.target_id} ({edit.action.value}, {edit.purpose.value})")
         if edit.new_text:
-            out.append(f"  now reads: {edit.new_text}")
+            out.append(f"  now reads: {_private(edit.new_text, state)}")
         if edit.reason:
-            out.append(f"  Document's reason: {edit.reason}")
+            out.append(f"  Document's reason: {_private(edit.reason, state)}")
         if not edit.evidence_ids:
             out.append("  cites: NOTHING — nothing in the profile backs this line")
             continue
@@ -118,7 +127,7 @@ def _changed_lines_text(state: GraphState) -> str:
                 # this means the block left state, not that the model made it up.
                 out.append(f"  cites {eid}: (record not in this run's evidence)")
             else:
-                text = " ".join(block.content.split())[:EVIDENCE_CHARS]
+                text = _private(" ".join(block.content.split()), state)[:EVIDENCE_CHARS]
                 out.append(f"  cites {eid}: {text}")
     if len(patches.edits) > MAX_CHANGED_LINES:
         out.append(f"(+{len(patches.edits) - MAX_CHANGED_LINES} more changed lines not shown)")
@@ -140,7 +149,7 @@ def _evidence_text(state: GraphState) -> str:
         return "(no evidence retrieved for this run)"
     out = []
     for block in state.evidence[:MAX_EVIDENCE_BLOCKS]:
-        text = " ".join(block.content.split())[:EVIDENCE_CHARS]
+        text = _private(" ".join(block.content.split()), state)[:EVIDENCE_CHARS]
         out.append(f"- {block.source_id}: {text}")
     if len(state.evidence) > MAX_EVIDENCE_BLOCKS:
         out.append(f"(+{len(state.evidence) - MAX_EVIDENCE_BLOCKS} more records not shown)")
@@ -197,12 +206,11 @@ def _sift(critique: Critique, rubric: str) -> Critique:
         schema's own default, so nothing is invented.
       - A `revise` left with nothing to fix becomes a `pass`. decide() sends
         every revise back to Document, which would rewrite from the same input
-        with no stated reason - and, until Document reads the critique (#76
-        item 1), from a byte-identical prompt.
-      - A `pass` carrying a major finding becomes a `revise`. Nothing
-        downstream reads Critique.items yet (#19), so a major finding under a
-        pass is a finding that disappears - and the rubric's major findings are
-        unbacked claims.
+        with no stated reason.
+      - A `pass` carrying a major finding becomes a `revise`. Document's
+        revision notes and the final review read the items of a revise only
+        (#19), so a major finding under a pass is a finding that disappears -
+        and the rubric's major findings are unbacked claims.
 
     The last two are reversible calls: the alternative is to raise and let the
     run fail loudly. Logged so a reader can see which one fired.
@@ -239,6 +247,33 @@ def _sift(critique: Critique, rubric: str) -> Critique:
     return critique.model_copy(update={"verdict": verdict, "items": items})
 
 
+CONTACT_WITHHELD = (
+    "NOTE: the lines at the top of the CV (name, contact details, any job title beside "
+    "them) are left out below on purpose, and [name], [email], [phone], [link] or [contact] stands "
+    "in for one further down. Other short lines above the first standard section, and a contact "
+    "section, may be left out too. The real CV has them all. Do not report them as missing.\n\n"
+)
+
+
+def _draft_text(state: GraphState) -> tuple[str, bool]:
+    """The draft to judge without contact details, and whether any were withheld.
+
+    state.document.content is the whole CV, so sending it gave the model provider
+    the candidate's name, email and phone on every call (bugs_audit_fixed.md #147).
+    No rubric dimension needs them and Document never edits the header. Rendered
+    from the same tree and edits document.node renders from, so every other line is
+    the one the human sees; the stored document is unchanged. With no tree or
+    patches (a hand-built state) there is no header to find, so content is only masked.
+    """
+    if state.cv_tree is None or state.document_patches is None:
+        full = state.document.content or ""
+        draft = mask_contact(full)
+    else:
+        tree = apply_edits(state.cv_tree, state.document_patches.edits)
+        full, draft = render_markdown(tree), render_without_contact(tree, state.cv_tree)
+    return draft, draft != full
+
+
 def node(state: GraphState) -> dict:
     """
     LangGraph node. Reviews state.document against state.active_rubric,
@@ -266,7 +301,9 @@ def node(state: GraphState) -> dict:
     # An empty draft is not a review, it is a paid call with nothing to judge
     # (#76 item 2). document.node renders the patched CV tree, so a blank one
     # means the tree was lost, not that the CV is short.
-    if not (state.document.content or "").strip():
+    # A contact block with nothing under it is just as empty to the Critic.
+    draft, contact_withheld = _draft_text(state)
+    if not (state.document.content or "").strip() or not draft.strip():
         raise ValueError(
             "critic.node() was given an empty document; there is nothing to review. "
             "document.node renders the CV tree, so an empty draft is a bug upstream."
@@ -284,7 +321,8 @@ def node(state: GraphState) -> dict:
         f"run):\n{_evidence_text(state)}\n\n"
         f"CHANGED LINES (the only lines Document wrote; everything else in "
         f"DOCUMENT is the candidate's own CV):\n{_changed_lines_text(state)}\n\n"
-        f"DOCUMENT:\n{state.document.content}"
+        f"{CONTACT_WITHHELD if contact_withheld else ''}"
+        f"DOCUMENT:\n{draft}"
     )
 
     result = structured_call(

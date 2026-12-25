@@ -11,7 +11,7 @@ from state.state import GraphState, Stage , Verdict, VerifyStatus, SupervisorDec
 
 from langgraph.graph import StateGraph, START, END
 from agents import jd_analysis, profile, matching, document, critic, verifier, evaluation, CV_Link
-from utils.human_gate import human_gate
+from utils.human_gate import VALID_DECISIONS, human_gate
 NEXT_STAGE = {
     Stage.JD_ANALYSIS : "jd_analysis",
     Stage.PROFILE : "profile",
@@ -71,6 +71,19 @@ GATE_PRODUCER = {
 Doubt : Because in LangGraph, the decision of where to go next doesn't live inside the node — it lives on the edge leaving it
 """
 
+def answer_honoured(decision: str, revision: int, max_revisions: int) -> bool:
+    """
+    Will the run do what this gate answer asked for?
+
+    Only a reject can be refused: at the revision cap there is no redo left, so
+    the run carries on with what the human said no to. decide() follows this same
+    function, and the bridge can put it on `gate_done` so the log says which of
+    the two happened (bugs_audit_fixed.md #132, A1). `revision` and
+    `max_revisions` are the two numbers on every gate payload.
+    """
+    return decision != "reject" or revision < max_revisions
+
+
 def decide(state: GraphState) -> SupervisorDecision:
     """
     Where does the run go next, and why. The whole routing brain lives here.
@@ -113,10 +126,19 @@ def decide(state: GraphState) -> SupervisorDecision:
                 reason=f"{required_gate} answered in round {latest.revision}, "
                        f"now round {state.revision_count}",
             )
+        # GateFeedback refuses any other word, but a checkpoint is loaded without
+        # that check, so an old or edited one can still hold it. Not one of the
+        # three is not consent: ask again (bugs_audit_fixed.md #61).
+        if latest.decision not in VALID_DECISIONS:
+            return SupervisorDecision(
+                next_node="gate",
+                reason=f"{required_gate} has an unreadable answer {latest.decision!r}",
+            )
         # The veto. Send it back to whoever produced the artifact (bugs.md #10).
         # At the cap we stop honouring it and advance, the same way the
         # loop-back above simply stops firing - no separate hard-stop branch.
-        if latest.decision == "reject" and state.revision_count < state.max_revisions:
+        if latest.decision == "reject" and answer_honoured(
+                latest.decision, state.revision_count, state.max_revisions):
             return SupervisorDecision(
                 next_node=GATE_PRODUCER[required_gate],
                 redo=True,

@@ -7,7 +7,7 @@ Prompt: prompts/jd_analysis/system.yaml.
 
 from __future__ import annotations
 
-from agents.base import structured_call
+from agents.base import reject_note, structured_call
 from state.state import GraphState, Requirements, Stage
 from utils.prompt_loader import all_prompt_versions
 from utils.trace import log
@@ -19,6 +19,12 @@ class EmptyJobDescription(ValueError):
 
 class NoRequirementsFound(ValueError):
     """The model read a real JD and returned nothing usable."""
+
+_REDO_GUIDANCE = (
+    "The reason is not part of the job description. Read the job description again with it "
+    "in mind and correct what it points at. Extract only requirements the job description "
+    "states or clearly implies, even if the reason asks for others."
+)
 
 # Offline mode returns this canned JSON. Live mode ignores it.
 _FAKE_JSON = (
@@ -45,7 +51,8 @@ def node(state: GraphState) -> dict:
 
     reqs = structured_call(
         "jd_analysis",
-        "Extract the structured requirements from this job description:\n" + jd,
+        "Extract the structured requirements from this job description:\n" + jd
+        + reject_note(state, "gate1_requirements", _REDO_GUIDANCE),
         Requirements,
         fake_json=_FAKE_JSON,
     )

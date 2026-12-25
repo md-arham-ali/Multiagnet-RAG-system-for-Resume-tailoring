@@ -52,7 +52,7 @@ from langchain_core.messages import HumanMessage
 from langchain_core.messages import AIMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.errors import InvalidUpdateError
+from langgraph.errors import GraphInterrupt, InvalidUpdateError
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 from pydantic import BaseModel, ValidationError
@@ -104,6 +104,7 @@ from state.state import (
     ProfileAssessment,
     ProfileBlock,
     ProfileEnrichment,
+    ReplaceEvidence,
     Requirement,
     RequirementAssessment,
     Requirements,
@@ -132,8 +133,9 @@ from utils import prompt_loader
 from utils.prompt_loader import all_prompt_versions
 from utils.bullet_rules import load_rules
 from utils.cv_handling import cv_extract as cv_extract_mod
-from utils.cv_handling.cv_edit import apply_edits, render_markdown
+from utils.cv_handling.cv_edit import apply_edits, contact_free_text, render_markdown
 from utils.cv_handling import cv_match as cv_match_mod
+from utils import checkpointer as checkpointer_mod
 from utils.checkpointer import make_checkpointer, make_serde, state_types
 from vectordb.store import Hit
 
@@ -591,7 +593,7 @@ def test_update_state_validates_and_shares_nothing():
 def test_get_field_falls_back_only_on_missing_or_none():
     report = FitReport(overall_fit=0.5)
     s = GraphState(fit_report=report, revision_count=0)
-    assert get_field(s, "fit_report") is report
+    assert get_field(s, "fit_report") is s.fit_report and s.fit_report == report   # the state holds its own copy (#72)
     assert get_field(s, "critique", "fallback") == "fallback"
     assert get_field(s, "no_such_field", 7) == 7
     assert get_field(s, "revision_count", 9) == 0     # falsy but set: not replaced
@@ -811,6 +813,76 @@ def test_a_gate_snapshot_holds_no_contact_header_or_raw_text(tmp_path):
     assert "RAW-PDF-TEXT" not in text
 
 
+# --- contact lines the parser filed under a real section, in a snapshot (DEC-711, #149) ---
+def _with_links(tree: CVTree) -> dict:
+    """The two cv_link artifacts: the tree, and one link per line below the header, holding the line's text."""
+    return {"cv_tree": tree, "line_links": [
+        LineLink(node_id=n.node_id, kind=n.kind, section_type=n.section_type, text=n.text, status=MatchStatus.UNMATCHED)
+        for n in cv_extract_mod.walk(tree.root) if n.depth >= 2 and n.section_type is not SectionType.HEADER]}
+
+
+def _snapshot(tree: CVTree, logs_dir: Path) -> tuple[str, dict, dict]:
+    """A real gate snapshot: (the file's text, tree node by id, link text by id)."""
+    path = log_state_snapshot(GraphState(run_id="r1", **_with_links(tree)), "gate3_fit", logs_dir=logs_dir)
+    text = path.read_text(encoding="utf-8")
+    data, nodes = json.loads(text), {}
+
+    def visit(node):
+        nodes[node["node_id"]] = node
+        for child in node["children"]:
+            visit(child)
+
+    visit(data["cv_tree"]["root"])
+    return text, nodes, {l["node_id"]: l["text"] for l in data["line_links"]}
+
+
+def test_a_snapshot_masks_a_contact_line_filed_as_a_project_in_the_tree_and_the_links(monkeypatch, tmp_path):
+    """Catches a page-2 "name | email | phone" line on disk through text, title, attrs or a line link."""
+    tree = _parse_lines(monkeypatch, *_CONTACT_TOP, "Projects", "Churn Model | XGBoost",
+                        "\u2022 Predicted churn for a telecom client",
+                        "Jane Doe | jane@x.com | +1 919 555 0123", "\u2022 Built dashboards for the sales team")
+    private = ["Jane Doe", "jane@x.com", "919 555 0123"]
+    entry = tree.root.children[1].children[1]
+    assert entry.node_id == "projects.1" and entry.title == "Jane Doe" and len(entry.attrs) == 3   # it is all there to leak
+    text, nodes, links = _snapshot(tree, tmp_path)
+
+    assert [x for x in [*private, *_SECRETS] if x in text] == []
+    masked = nodes["projects.1"]
+    assert (masked["text"], masked["title"], set(masked["attrs"].values())) == ("[contact]", "", {""})
+    assert links["projects.1"] == "[contact]"
+    for node_id, line in (("projects.0.b0", "Predicted churn for a telecom client"),
+                          ("projects.1.b0", "Built dashboards for the sales team")):
+        assert nodes[node_id]["text"] == links[node_id] == line                # ordinary lines are unchanged
+    assert (nodes["projects.0"]["title"], nodes["projects.0"]["text"]) == ("Churn Model", "Churn Model | XGBoost")
+
+
+def test_a_skill_beside_a_masked_contact_line_keeps_its_group_in_a_snapshot(monkeypatch, tmp_path):
+    """Catches a skill losing its group because the group's name is not in the skill's own cut text."""
+    tree = _parse_lines(monkeypatch, *_CONTACT_TOP, "Skills", "Tools: Git, SQL", "github.com/janedoe jane.doe@example.com")
+    assert "janedoe" in tree.root.children[1].children[0].children[1].text        # run into the "SQL" item
+    text, nodes, links = _snapshot(tree, tmp_path)
+    assert "janedoe" not in text and "jane.doe" not in text
+    for node_id, skill in (("skills.0.i0", "Git"), ("skills.0.i1", "SQL")):
+        assert nodes[node_id]["text"] == links[node_id] == skill
+        assert nodes[node_id]["attrs"] == {"fragment": "1", "group": "Tools"}
+    assert nodes["skills.0"]["title"] == "Tools"
+
+
+def test_a_cv_tree_that_cannot_be_checked_is_logged_with_its_text_hidden():
+    """Catches a crash, or an unchecked CV line logged as it is, when the tree does not validate."""
+    dumped = GraphState(**_with_links(_doc_tree())).model_dump(mode="json")
+    del dumped["cv_tree"]["source_file"]
+    with pytest.raises(ValidationError):
+        CVTree.model_validate(dumped["cv_tree"])
+    out = state_utils.scrub_cv_artifact(dumped)
+    texts = [l["text"] for l in out["line_links"]]
+    assert len(texts) == len(dumped["line_links"]) and set(texts) == {"[hidden]"}
+    for tree in (out["cv_tree"], state_utils.scrub_cv_tree(dumped["cv_tree"])):
+        dump = json.dumps(tree)
+        assert "projects.0.b0" in dump and "[hidden]" in dump                  # the structure stays
+        assert [x for x in ("Churn", "Built dashboards", "Databases", "Ran reports") if x in dump] == []
+
+
 @pytest.mark.parametrize("run_id", ["../escaped", "nested/../../escaped"])
 def test_a_snapshot_never_writes_outside_its_logs_dir(tmp_path, run_id):
     logs = tmp_path / "logs"
@@ -842,15 +914,33 @@ def test_a_misspelled_update_key_is_dropped_silently():
     assert _field(out, "revision_count") in (None, 0) and "revison_count" not in out
 
 
-@pytest.mark.xfail(strict=True, reason="bugs_audit_fixed.md #72 item 1: GraphState ignores a field it "
-                                       "doesn't have, so a typo'd input is lost without a word")
 def test_graphstate_refuses_a_field_it_does_not_have():
     with pytest.raises(ValidationError):
         GraphState(job_descripton="Data Engineer")
 
 
-@pytest.mark.xfail(strict=True, reason="bugs_audit_fixed.md #72 item 2: nodes receive the stored artifact "
-                                       "objects themselves, so an in-place edit changes later nodes' state")
+def test_a_state_shares_no_model_with_what_built_it():
+    """Catches an in-place edit reaching another state through a shared object (DEC-513)."""
+    values = _artifacts()
+    state = GraphState(**values)
+    checked = 0
+    for name, given in values.items():
+        held = getattr(state, name)
+        assert held == given, name
+        for h, g in zip(held, given) if isinstance(given, list) else [(held, given)]:
+            if isinstance(g, BaseModel):
+                assert h is not g, name
+                checked += 1
+    assert checked >= 10
+    assert state.cv_tree.root.children[0] is not values["cv_tree"].root.children[0]      # nested ones too
+    assert update_state(state, revision_count=2).fit_report is not state.fit_report
+
+
+def test_update_state_refuses_a_misspelled_field():
+    with pytest.raises(ValidationError):
+        update_state(GraphState(), revison_count=1)
+
+
 def test_a_node_mutating_an_artifact_in_place_does_not_change_what_later_nodes_see():
     seen = {}
 
@@ -1044,11 +1134,12 @@ class FakeRetriever:
         self.hits: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
         self.calls = []
 
-    def hybrid(self, collection, query, k=5, where=None):
+    def hybrid(self, collection, query, k=5, where=None, allowed=None):
         types = where["type"]["$in"]
         self.calls.append((collection, query, k, tuple(types)))
         return [Hit(id=i, document=d, metadata={"type": t}, score=1.0, distance=0.0)
-                for i, d, t in self.hits.get((query, types[0]), [])[:k]]
+                for i, d, t in self.hits.get((query, types[0]), [])
+                if allowed is None or allowed(i, {"type": t})][:k]
 
 
 @pytest.fixture
@@ -1151,14 +1242,14 @@ def test_gap_questions_only_where_support_is_weak_and_a_question_exists(monkeypa
         ("SQL", "What scale?"), ("Spark", "Used Spark?")]
 
 
-@pytest.mark.xfail(strict=True, reason="bugs_audit_fixed.md #57: gap questions are not checked against state.requirements")
 def test_a_gap_question_for_an_unrequested_requirement_is_dropped(monkeypatch, retriever):
     monkeypatch.setattr(profile, "structured_call", Door(ProfileAssessment(assessments=[
         RequirementAssessment(requirement="Python", support=Support.PARTIAL, gap_question="What scale?"),
         RequirementAssessment(requirement="Kubernetes", support=Support.NONE, gap_question="Used k8s?"),
     ])))
     out = profile.node(GraphState(requirements=REQS))
-    assert [q.requirement for q in out["gap_questions"]] == ["Python"]
+    # Kubernetes was never asked for. SQL was, and the model skipped it, so it is asked (#79 item 2).
+    assert [q.requirement for q in out["gap_questions"]] == ["Python", "SQL"]
 
 
 def test_profile_with_no_requirements_makes_no_llm_call(monkeypatch, retriever):
@@ -1218,37 +1309,39 @@ def test_enrich_keeps_polished_answers_and_drops_declined_ones(monkeypatch, save
         ("SQL", "Queried 40M-row tables for weekly revenue reports.")]
 
 
-@pytest.mark.xfail(strict=True, reason="bugs_audit_fixed.md #14: enrich() trusts the model's list over state")
-def test_enrich_never_stores_a_requirement_nobody_answered(monkeypatch, saved):
+# The three #14 tests check the design decided 2026-10-09: the model's polished answer is trusted (#122).
+def test_enrich_skips_an_answer_the_model_left_blank(monkeypatch, saved):
+    """Catches "the candidate has not done this" (a blank polished answer) becoming evidence."""
     monkeypatch.setattr(profile, "structured_call", Door(ProfileEnrichment(polished=[
         GapAnswerPolish(requirement="SQL", gap_question="What scale was it?", answer="40M rows",
                         polished_answer="Queried 40M-row tables."),
-        GapAnswerPolish(requirement="Kubernetes", gap_question="k8s?", answer="yes",
-                        polished_answer="Ran Kubernetes clusters."),
+        GapAnswerPolish(requirement="Spark", gap_question="Have you used Spark?", answer="no",
+                        polished_answer="  "),
     ])))
-    out = profile.enrich(GraphState(gap_questions=GAP_QS, gap_answers={"SQL": "40M rows"}))
+    out = profile.enrich(GraphState(gap_questions=GAP_QS, gap_answers={"SQL": "40M rows", "Spark": "no"}))
     assert [b.source_id for b in out["evidence"]] == ["gap_answer:SQL"]
+    ((entries, _),) = saved
+    assert [e["requirement"] for e in entries] == ["SQL"]
 
 
-@pytest.mark.xfail(strict=True, reason="bugs_audit_fixed.md #14: the audit trail is copied from the model's echo")
-def test_enrich_stores_what_the_human_typed_and_was_asked(monkeypatch, saved):
+def test_enrich_stores_the_polished_text_as_the_content(monkeypatch, saved):
+    """Catches the raw answer, or a changed one, being used in place of the polished text."""
     monkeypatch.setattr(profile, "structured_call", Door(ProfileEnrichment(polished=[
-        GapAnswerPolish(requirement="SQL", gap_question="Scale?", answer="used sql a lot",
+        GapAnswerPolish(requirement="SQL", gap_question="What scale was it?", answer="40M rows, weekly",
                         polished_answer="Queried 40M-row tables."),
     ])))
-    profile.enrich(GraphState(gap_questions=GAP_QS, gap_answers={"SQL": "40M rows, weekly reports"}))
+    out = profile.enrich(GraphState(gap_questions=GAP_QS, gap_answers={"SQL": "40M rows, weekly"}))
     ((entries, _),) = saved
-    assert entries[0]["raw_answer"] == "40M rows, weekly reports"
-    assert entries[0]["question"] == "What scale was it?"
+    assert [b.content for b in out["evidence"]] == [e["content"] for e in entries] == ["Queried 40M-row tables."]
 
 
-@pytest.mark.xfail(strict=True, reason="bugs_audit_fixed.md #57: a re-answered gap keeps its first answer in-run")
 def test_a_reanswered_gap_reaches_evidence():
-    # Gate 2 rejected -> profile redone -> the human answers SQL again. enrich()
-    # reuses source_id "gap_answer:SQL", so merge_evidence keeps the old block.
+    # The human answers SQL again after Profile was redone. enrich() reuses source_id
+    # "gap_answer:SQL"; Profile's ReplaceEvidence has already cleared the old block (#27).
     old = ProfileBlock(source_id="gap_answer:SQL", content="old answer", category="gap_answer")
     new = ProfileBlock(source_id="gap_answer:SQL", content="corrected answer", category="gap_answer")
-    assert "corrected answer" in [b.content for b in merge_evidence([old], [new])]
+    after_redo = merge_evidence([old], ReplaceEvidence([]))
+    assert [b.content for b in merge_evidence(after_redo, [new])] == ["corrected answer"]
 
 
 # --- JD analysis + Profile in depth (2026-10-13) ------------------------------------------
@@ -1305,8 +1398,7 @@ def _structured_call_sites() -> list[tuple[str, str | None, str | None]]:
 
 
 def _live_prompt_text(agent: str) -> str:
-    """The prompt as it is on disk right now. Not load_prompt: its lru_cache (audit #15) hides an
-    edit made inside a long-lived process."""
+    """The prompt as it is on disk right now, read without load_prompt so its cache cannot matter."""
     data = yaml.safe_load((config.PROMPTS_DIR / agent / "system.yaml").read_text(encoding="utf-8"))
     return data["system_prompt"]
 
@@ -1486,7 +1578,7 @@ def test_real_retrieval_honours_every_quota_and_its_type_filter(monkeypatch, rea
         by_type[block.category] = by_type.get(block.category, 0) + 1
     for types, n in profile.QUOTAS:
         assert sum(by_type.get(t, 0) for t in types) == n, (types, by_type)
-    assert set(by_type) <= {t for types, _ in profile.QUOTAS for t in types}   # never education etc.
+    assert set(by_type) <= {t for types, _ in profile.QUOTAS for t in types}   # only types a quota asks for
     assert len({b.source_id for b in out["evidence"]}) == len(out["evidence"])
     assert door.calls[0].user_input.count("\n- ") == sum(n for _, n in profile.QUOTAS)
 
@@ -1550,12 +1642,288 @@ def test_an_offline_enrich_never_writes_to_the_real_profile_store(fake_llm, save
     assert saved == []        # final_review.close_run already skips its writes offline
 
 
-@pytest.mark.xfail(strict=True, reason="bugs_audit_fixed.md #73 item 7: retrieval reads one shared profile "
-                                       "collection; nothing scopes it to the run's account (Stage 0 §13)")
-def test_profile_retrieval_is_scoped_to_the_runs_own_account(monkeypatch, retriever):
+def test_profile_retrieval_is_scoped_to_the_runs_own_account(monkeypatch, retriever, tmp_path):
+    """Catches another account's saved answer reaching this run's evidence or prompt."""
+    entries = tmp_path / "manual_entries.json"
+    entries.write_text(json.dumps([{"id": "a1", "owner": "p-alice"}, {"id": "b1", "owner": "p-bob"}]))
+    monkeypatch.setattr(profile_store, "MANUAL_ENTRIES", entries)
+    retriever.hits[("SQL", profile.QUOTAS[0][0][0])] = [
+        ("gap_answer:b1", "Bob's answer", "gap_answer"), ("gap_answer:a1", "Alice's answer", "gap_answer")]
+    door = Door(ProfileAssessment())
+    monkeypatch.setattr(profile, "structured_call", door)
+    out = profile.node(GraphState(requirements=REQS, run_id="r1", profile_id="p-alice"))
+    assert [b.source_id for b in out["evidence"]] == ["gap_answer:a1"]
+    assert "Alice's answer" in door.calls[0].user_input and "Bob" not in door.calls[0].user_input
+
+
+# --- saved entries: whose record a run may use (DEC-500), and saved answers (DEC-514) ------
+@pytest.fixture
+def on_file(monkeypatch, tmp_path):
+    """on_file(row, ...) writes the entries file the profile store reads, in tmp_path."""
+    path = tmp_path / "manual_entries.json"
+    monkeypatch.setattr(profile_store, "MANUAL_ENTRIES", path)
+    return lambda *rows: path.write_text(json.dumps(list(rows)), encoding="utf-8")
+
+
+def _answer_row(id_, owner, content, requirement="SQL", created="2026-12-01T10:00:00+00:00"):
+    return {"id": id_, "section": "gap_answers", "source": "gap_interview", "created": created,
+            **({"owner": owner} if owner else {}),
+            "record": {"gap_answer_id": id_, "requirement": requirement, "content": content}}
+
+
+class _HitRetriever:
+    """Like FakeRetriever, with whole Hits, so a record can carry `source` as Build Profile stamps it."""
+
+    def __init__(self, hits):
+        self.hits, self.calls = hits, []
+
+    def hybrid(self, collection, query, k=5, where=None, allowed=None):
+        kind = where["type"]["$in"][0]
+        self.calls.append((query, kind, k))
+        return [h for h in self.hits.get((query, kind), []) if allowed is None or allowed(h.id, h.metadata)][:k]
+
+
+def _hit(id_, text, **metadata):
+    return Hit(id=id_, document=text, metadata=metadata, score=1.0, distance=0.0)
+
+
+def _run_profile(monkeypatch, answer=None, **state):
+    """profile.node on REQS (Python, SQL); returns (its output, the prompt it sent)."""
+    door = Door(answer or ProfileAssessment())
+    monkeypatch.setattr(profile, "structured_call", door)
+    out = profile.node(GraphState(requirements=REQS, **state))
+    return out, door.calls[0].user_input
+
+
+@pytest.mark.parametrize("index_id, metadata, usable", [
+    ("project:seed1", {"type": "project"}, True),
+    ("project:seed1", None, True),
+    ("project:mine", {"type": "project", "source": "build_profile"}, True),
+    ("gap_answer:mine", {"type": "gap_answer"}, True),
+    ("project:theirs", {"type": "project", "source": "build_profile"}, False),
+    ("project:theirs", {"type": "project"}, False),                 # foreign by id alone
+    ("project:gone", {"type": "project", "source": "build_profile"}, False),
+    ("gap_answer:gone", {"type": "gap_answer"}, False),
+])
+def test_a_run_may_use_seed_records_and_its_own_entries_on_file(index_id, metadata, usable):
+    assert profile_store.may_use(index_id, metadata, {"mine"}, {"theirs"}) is usable
+
+
+def test_entries_split_into_the_accounts_own_and_everyone_elses(on_file):
+    from backend.auth.store import ADMIN_PROFILE_ID
+    on_file({"id": "a1", "owner": "p-alice"}, {"id": "b1", "owner": "p-bob"}, {"id": "old"}, "junk", {"owner": "p-alice"})
+    assert profile_store.entry_scope("p-alice") == ({"a1"}, {"b1", "old"})
+    assert profile_store.entry_scope(ADMIN_PROFILE_ID) == ({"old"}, {"a1", "b1"})   # ownerless is the admin's
+
+
+def test_a_damaged_entries_file_hides_user_written_records_and_never_shows_them(on_file, monkeypatch):
+    on_file()
+    profile_store.MANUAL_ENTRIES.write_text("{}", encoding="utf-8")
+    assert profile_store.entry_scope("p-alice") == (set(), set())
+    assert profile_store.stored_gap_answers("p-alice") == []
+    monkeypatch.setattr(profile, "_retriever", _HitRetriever({("SQL", "gap_answer"): [
+        _hit("gap_answer:b1", "Bob wrote SQL", type="gap_answer")]}))
+    out, prompt = _run_profile(monkeypatch, profile_id="p-alice")
+    assert out["evidence"] == [] and "Bob" not in prompt
+
+
+@pytest.mark.parametrize("kind, leftover", [
+    ("gap_answer", _hit("gap_answer:gone", "a deleted answer", type="gap_answer")),
+    ("project", _hit("project:gone", "a deleted project", type="project", source="build_profile")),
+])
+def test_a_deleted_entrys_leftover_vector_is_not_used_by_an_accounts_run(on_file, monkeypatch, kind, leftover):
+    """Catches a deleted entry, still in the index, coming back as everybody's evidence (#145.1)."""
+    on_file()
+    seed = _hit("skill:seed1", "SQL reporting", type="skill")
+    monkeypatch.setattr(profile, "_retriever", _HitRetriever({("SQL", kind): [leftover], ("SQL", "skill"): [seed]}))
+    out, prompt = _run_profile(monkeypatch, profile_id="p-alice")
+    assert [b.source_id for b in out["evidence"]] == ["skill:seed1"]
+    assert "a deleted" not in prompt and "SQL reporting" in prompt
+    out, prompt = _run_profile(monkeypatch)                          # no account: reads everything, as before
+    assert {b.source_id for b in out["evidence"]} == {"skill:seed1", leftover.id}
+    assert "a deleted" in prompt
+
+
+def test_an_own_answer_behind_a_leftover_is_still_found(on_file, monkeypatch):
+    # The one gap_answer slot must not go to the leftover: it is left out before the search ranks (#153).
+    on_file(_answer_row("mine", "p-alice", "Tuned Postgres", requirement="Databases"))
+    fake = _HitRetriever({("SQL", "gap_answer"): [_hit("gap_answer:gone", "a deleted answer", type="gap_answer"),
+                                                  _hit("gap_answer:mine", "Tuned Postgres", type="gap_answer")]})
+    monkeypatch.setattr(profile, "_retriever", fake)
+    out, prompt = _run_profile(monkeypatch, profile_id="p-alice")
+    assert [k for q, kind, k in fake.calls if (q, kind) == ("SQL", "gap_answer")] == [1]
+    assert [b.source_id for b in out["evidence"]] == ["gap_answer:mine"]
+    assert "Tuned Postgres" in prompt and "a deleted" not in prompt
+
+
+_ASKS_SQL = ProfileAssessment(assessments=[
+    RequirementAssessment(requirement="Python", support=Support.STRONG),
+    RequirementAssessment(requirement="SQL", support=Support.NONE, gap_question="Have you used SQL?")])
+_SKIPS_SQL = ProfileAssessment(assessments=[RequirementAssessment(requirement="Python", support=Support.STRONG)])
+
+
+@pytest.mark.parametrize("answer", [_ASKS_SQL, _SKIPS_SQL], ids=["model-asks-again", "model-skips-it"])
+def test_a_saved_answer_reaches_evidence_unsearched_and_is_not_asked_again(on_file, monkeypatch, retriever, answer):
+    on_file(_answer_row("a1", "p-alice", "Queried 40M rows\nfor weekly reports", requirement=" sql "))
+    out, prompt = _run_profile(monkeypatch, answer, profile_id="p-alice")
+    assert [(b.source_id, b.content, b.category) for b in out["evidence"]] == [
+        ("gap_answer:a1", "Queried 40M rows\nfor weekly reports", "gap_answer")]
+    assert prompt.endswith("REQUIREMENT: SQL\nANSWERED BEFORE: Queried 40M rows for weekly reports\n"
+                           f"EVIDENCE:\n{profile.NOTHING_RETRIEVED}")
+    assert prompt.count("ANSWERED BEFORE") == 1                       # not under Python
+    assert out["gap_questions"] == []
+
+
+def test_the_newest_saved_answer_is_the_one_shown_as_answered(on_file, monkeypatch, retriever):
+    on_file(_answer_row("new", "p-alice", "the newer answer", created="2026-12-20T10:00:00+00:00"),     # newest first on file
+            _answer_row("old", "p-alice", "the older answer", created="2026-12-01T10:00:00+00:00"))
+    retriever.hits[("SQL", "gap_answer")] = [("gap_answer:old", "the older answer", "gap_answer")]
+    out, prompt = _run_profile(monkeypatch, profile_id="p-alice")
+    assert "ANSWERED BEFORE: the newer answer\nEVIDENCE:\n- the older answer" in prompt    # the older one: search only
+    assert [b.source_id for b in out["evidence"]] == ["gap_answer:new", "gap_answer:old"]
+
+
+@pytest.mark.parametrize("owner, reader, found_by_search", [
+    ("p-bob", "p-alice", False), (None, "p-alice", False), (None, "admin", True)],
+    ids=["another-account", "ownerless", "ownerless-for-the-admin"])
+def test_an_answer_not_saved_by_this_account_is_never_looked_up(on_file, monkeypatch, retriever, owner, reader,
+                                                                found_by_search):
+    from backend.auth.store import ADMIN_PROFILE_ID
+    on_file(_answer_row("x1", owner, "somebody's answer"))
+    retriever.hits[("SQL", "gap_answer")] = [("gap_answer:x1", "somebody's answer", "gap_answer")]
+    out, prompt = _run_profile(monkeypatch, _ASKS_SQL, profile_id=ADMIN_PROFILE_ID if reader == "admin" else reader)
+    assert "ANSWERED BEFORE" not in prompt
+    assert ("somebody's answer" in prompt) is found_by_search
+    assert [b.source_id for b in out["evidence"]] == (["gap_answer:x1"] if found_by_search else [])
+    assert [q.requirement for q in out["gap_questions"]] == ["SQL"]    # still asked
+
+
+def test_a_broken_saved_answer_is_skipped_without_an_error(on_file):
+    good = _answer_row("ok", "p-alice", "Queried 40M rows")
+    on_file("text", None, {"section": "gap_answers", "owner": "p-alice"},
+            _answer_row("blank", "p-alice", "   "), _answer_row("no-text", "p-alice", None),
+            _answer_row("no-req", "p-alice", "x", requirement=" "), _answer_row("odd-req", "p-alice", "x", requirement=7),
+            {**good, "id": "no-record", "record": None}, {**good, "id": "a-project", "section": "projects"},
+            {**good, "created": None})
+    assert profile_store.stored_gap_answers("p-alice") == [("SQL", "gap_answer:ok", "Queried 40M rows")]
+
+
+def test_a_saved_answer_search_also_finds_is_shown_once(on_file, monkeypatch, retriever):
+    on_file(_answer_row("a1", "p-alice", "Queried 40M rows"))
+    retriever.hits[("SQL", "gap_answer")] = [("gap_answer:a1", "Queried 40M rows", "gap_answer")]
+    out, prompt = _run_profile(monkeypatch, profile_id="p-alice")
+    assert [b.source_id for b in out["evidence"]] == ["gap_answer:a1"]
+    assert prompt.count("Queried 40M rows") == 1
+
+
+@pytest.mark.parametrize("reason, asked", [("ask me about SQL again", ["SQL"]), (None, [])], ids=["reason", "no-reason"])
+def test_a_reject_with_a_reason_may_ask_an_answered_question_again(on_file, monkeypatch, retriever, reason, asked):
+    on_file(_answer_row("a1", "p-alice", "Queried 40M rows"))
+    reject = GateFeedback(gate="gate2_evidence", decision="reject", feedback=reason)
+    out, _ = _run_profile(monkeypatch, _ASKS_SQL, profile_id="p-alice", gate_feedback=[reject], revision_count=1)
+    assert [q.requirement for q in out["gap_questions"]] == asked
+    assert [b.source_id for b in out["evidence"]] == ["gap_answer:a1"]
+
+
+def test_a_run_without_an_account_never_reads_saved_answers(on_file, monkeypatch, retriever):
+    on_file(_answer_row("a1", "p-alice", "Queried 40M rows"), _answer_row("a2", None, "ownerless"))
+    out, prompt = _run_profile(monkeypatch, _ASKS_SQL)
+    nothing = f"EVIDENCE:\n{profile.NOTHING_RETRIEVED}"
+    assert prompt == f"REQUIREMENT: Python\n{nothing}\n\nREQUIREMENT: SQL\n{nothing}"
+    assert out["evidence"] == [] and [q.requirement for q in out["gap_questions"]] == ["SQL"]
+
+
+def test_one_education_or_activity_record_is_evidence_beside_the_coursework_slot(monkeypatch, retriever):
+    """Catches a degree or leadership requirement no record can ever back (DEC-515)."""
+    retriever.hits = {
+        ("Python", "education"): [("education:e1", "BSc Computer Science", "education"),
+                                  ("extracurricular:x1", "Led the coding club", "extracurricular")],
+        ("Python", "achievement"): [("coursework:c1", "Python course", "coursework")],
+        ("SQL", "education"): [("extracurricular:x2", "Ran the data society", "extracurricular")]}
+    out, prompt = _run_profile(monkeypatch)
+    assert {(b.source_id, b.category) for b in out["evidence"]} == {
+        ("education:e1", "education"), ("coursework:c1", "coursework"), ("extracurricular:x2", "extracurricular")}
+    assert "- BSc Computer Science" in prompt and "- Ran the data society" in prompt
+    assert "Led the coding club" not in prompt                         # one per requirement
+
+
+# --- whose entries the search may see, and the save-to-lookup round trip (DEC-500, DEC-514, #153) ---
+def test_an_accounts_run_searches_each_quota_once_for_no_more_than_it_needs(on_file, monkeypatch):
+    """Catches the wider or second search coming back: every extra record is reranked, and paid for in time (#153)."""
+    on_file(*[{"id": f"b{i}", "owner": "p-bob"} for i in range(25)])
+    fake = _HitRetriever({})
+    monkeypatch.setattr(profile, "_retriever", fake)
+    _run_profile(monkeypatch, profile_id="p-alice")
+    assert fake.calls == [(r.text, types[0], n) for r in REQS.requirements for types, n in profile.QUOTAS]
+
+
+def test_an_entry_indexed_by_another_account_during_the_search_is_not_used(on_file, monkeypatch):
+    """Catches trusting the search alone: it cannot leave out an entry that was not there when it looked (#153)."""
+    on_file()
+    late = _hit("gap_answer:late", "Bob's words", type="gap_answer")
+    monkeypatch.setattr(profile, "_retriever", SimpleNamespace(
+        hybrid=lambda collection, query, k=5, where=None, allowed=None: [late]))
+    out, prompt = _run_profile(monkeypatch, profile_id="p-alice")
+    assert out["evidence"] == [] and "Bob's words" not in prompt
+
+
+def test_a_quota_is_filled_from_the_accounts_own_entries_only(on_file, monkeypatch):
+    """Catches other accounts' entries taking places in a quota, or a quota overfilled (DEC-500, #153)."""
+    quota = next(n for types, n in profile.QUOTAS if "skill" in types)
+    own, theirs = [f"a{i}" for i in range(quota + 2)], ["b0", "b1"]
+    on_file(*[{"id": i, "owner": "p-alice"} for i in own], *[{"id": i, "owner": "p-bob"} for i in theirs])
+    monkeypatch.setattr(profile, "_retriever", _HitRetriever({("SQL", "skill"): [
+        _hit(f"skill:{i}", f"Skill {i}", type="skill", source="build_profile") for i in theirs + own]}))
+    out, _ = _run_profile(monkeypatch, profile_id="p-alice")
+    assert [b.source_id for b in out["evidence"]] == [f"skill:{i}" for i in own[:quota]]
+
+
+@pytest.mark.parametrize("others", [3, 25])          # the search looks at 20 records per channel
+def test_closer_answers_of_others_never_hide_the_accounts_own(on_file, monkeypatch, real_index, others):
+    """Catches the account's own answer lost inside the real search, behind other accounts' (#153, DEC-807)."""
+    ids = [f"gap_answer:b{i}" for i in range(others)] + ["gap_answer:mine"]
+    texts = ["Kubernetes"] * others + ["Ran container clusters at Acme"]
+    real_index.add("profile", ids, texts, [{"type": "gap_answer"}] * len(ids))
+    on_file(*[{"id": f"b{i}", "owner": "p-bob"} for i in range(others)],
+            _answer_row("mine", "p-alice", texts[-1], requirement="Containers"))      # so only search can find it
     monkeypatch.setattr(profile, "structured_call", Door(ProfileAssessment()))
-    profile.node(GraphState(requirements=REQS, run_id="r1", **{"profile_id": "p-alice"}))
-    assert retriever.calls and all("p-alice" in json.dumps(c) for c in retriever.calls)
+    out = profile.node(GraphState(requirements=Requirements(requirements=[Requirement(text="Kubernetes")]),
+                                  profile_id="p-alice"))
+    assert [b.source_id for b in out["evidence"] if b.category == "gap_answer"] == ["gap_answer:mine"]
+
+
+def test_a_saved_answer_still_backs_another_requirement(on_file, monkeypatch, retriever):
+    """Catches an answer hidden everywhere because one requirement already shows it (DEC-514)."""
+    on_file(_answer_row("a1", "p-alice", "Queried 40M rows"))
+    hit = ("gap_answer:a1", "Queried 40M rows", "gap_answer")
+    retriever.hits = {("Python", "gap_answer"): [hit], ("SQL", "gap_answer"): [hit]}
+    out, prompt = _run_profile(monkeypatch, profile_id="p-alice")
+    assert prompt == ("REQUIREMENT: Python\nEVIDENCE:\n- Queried 40M rows\n\n"
+                      f"REQUIREMENT: SQL\nANSWERED BEFORE: Queried 40M rows\nEVIDENCE:\n{profile.NOTHING_RETRIEVED}")
+    assert [b.source_id for b in out["evidence"]] == ["gap_answer:a1"]
+
+
+def test_an_answer_enrich_saves_is_looked_up_by_its_own_account_only(on_file, monkeypatch):
+    """Catches the writer and the reader disagreeing on owner, section, id or type (DEC-500, DEC-514)."""
+    on_file()
+    store, real_save = _RecordingStore(), profile_store.save_gap_answers
+    monkeypatch.setattr(profile, "SAVE_OFFLINE", True)           # the store above and tmp_path take the save
+    monkeypatch.setattr(profile, "save_gap_answers",
+                        lambda entries, run_id=None: real_save(entries, store=store, run_id=run_id))
+    monkeypatch.setattr(profile, "structured_call", Door(ProfileEnrichment(polished=[
+        GapAnswerPolish(requirement="SQL", gap_question="q", answer="a", polished_answer="Queried 40M rows")])))
+    profile.enrich(GraphState(run_id="r1", profile_id="p-alice", gap_questions=GAP_QS, gap_answers={"SQL": "a"}))
+
+    ((_, vector_id, text, metadata),) = store.rows
+    assert metadata["type"] == "gap_answer"
+    monkeypatch.setattr(profile, "_retriever", _HitRetriever({("SQL", "gap_answer"): [
+        _hit(vector_id, text, **metadata)]}))
+    alice, alice_prompt = _run_profile(monkeypatch, _ASKS_SQL, profile_id="p-alice")
+    bob, bob_prompt = _run_profile(monkeypatch, _ASKS_SQL, profile_id="p-bob")
+    assert "ANSWERED BEFORE: Queried 40M rows" in alice_prompt and alice["gap_questions"] == []
+    assert [b.source_id for b in alice["evidence"]] == [vector_id]
+    assert bob["evidence"] == [] and text not in bob_prompt
+    assert [q.requirement for q in bob["gap_questions"]] == ["SQL"]
 
 
 def test_saved_gap_answers_carry_the_runs_account(monkeypatch, saved):
@@ -1996,6 +2364,73 @@ def test_matching_in_a_real_graph_reads_typed_state_and_hands_off_to_cv_link(mon
     assert _field(out, "stage") is Stage.CV_LINK
 
 
+# --- a redo at gates 1-3 carries the reviewer's reason (DEC-504) ------------------------------
+_REDO_STEPS = {     # gate -> the agent it sends back, and an answer that agent accepts
+    "gate1_requirements": (jd_analysis, REQS),
+    "gate2_evidence": (profile, ProfileAssessment()),
+    "gate3_fit": (matching, MatchAssessment()),
+}
+_REASON = "SQL is the main thing here, look again"
+
+
+def _redo_prompt(monkeypatch, gate, *feedback):
+    agent, answer = _REDO_STEPS[gate]
+    door = Door(answer)
+    monkeypatch.setattr(agent, "structured_call", door)
+    agent.node(GraphState(job_description=JD, requirements=REQS, evidence=EVIDENCE, gate_feedback=list(feedback)))
+    (call,) = door.calls
+    return call.user_input
+
+
+def _answer(gate, decision, text=None):
+    return GateFeedback(gate=gate, decision=decision, feedback=text)
+
+
+@pytest.mark.parametrize("gate", sorted(_REDO_STEPS))
+def test_a_redo_shows_the_agent_the_latest_reason_after_its_usual_prompt(monkeypatch, retriever, gate):
+    plain = _redo_prompt(monkeypatch, gate)
+    redo = _redo_prompt(monkeypatch, gate, _answer(gate, "reject", "an older reason"), _answer(gate, "reject", _REASON))
+    assert redo.startswith(plain)
+    added = redo[len(plain):]
+    assert _REASON in added and "an older reason" not in added
+    assert added.endswith(_REDO_STEPS[gate][0]._REDO_GUIDANCE)       # what the agent may do with it
+
+
+@pytest.mark.parametrize("gate", sorted(_REDO_STEPS))
+def test_without_a_standing_reject_and_a_reason_the_prompt_is_unchanged(monkeypatch, retriever, gate):
+    plain = _redo_prompt(monkeypatch, gate)
+    others = [_answer(g, "reject", _REASON) for g in GATE_PRODUCER if g != gate]
+    cases = {
+        "approved": [_answer(gate, "approve", _REASON)],
+        "edited": [_answer(gate, "edit", _REASON)],
+        "no reason": [_answer(gate, "reject")],
+        "blank reason": [_answer(gate, "reject", "  \n")],
+        "rejected, then approved": [_answer(gate, "reject", _REASON), _answer(gate, "approve")],
+        "rejected at the other gates": others,
+    }
+    changed = [name for name, feedback in cases.items() if _redo_prompt(monkeypatch, gate, *feedback) != plain]
+    assert changed == []
+
+
+def test_through_the_graph_a_gate_1_reason_reaches_the_redo_and_not_the_next_agent(monkeypatch, retriever, snapshots):
+    jd_door, profile_door = Door(REQS, REQS), Door(ProfileAssessment())
+    monkeypatch.setattr(jd_analysis, "structured_call", jd_door)
+    monkeypatch.setattr(profile, "structured_call", profile_door)
+    graph = sup_mod.build_graph(checkpointer=InMemorySaver(serde=make_serde()))
+    cfg = {"configurable": {"thread_id": "redo-reason"}}
+    paused_at = []
+    for step in (GraphState(run_id="r1", job_description=JD),
+                 Command(resume={"decision": "reject", "feedback": _REASON}),
+                 Command(resume={"decision": "approve"})):
+        updates = list(graph.stream(step, cfg, stream_mode="updates"))
+        paused_at += [u["__interrupt__"][0].value["gate"] for u in updates if "__interrupt__" in u]
+    assert paused_at == ["gate1_requirements", "gate1_requirements", "gate2_evidence"]
+    first, second = (c.user_input for c in jd_door.calls)
+    assert _REASON not in first and second.startswith(first) and _REASON in second
+    (call,) = profile_door.calls
+    assert _REASON not in call.user_input
+
+
 # ---------------------------------------------------------------------------
 # utils/human_gate.py - one node for all four gates
 # ---------------------------------------------------------------------------
@@ -2022,6 +2457,14 @@ def gate_io(monkeypatch, snapshots):
 
     monkeypatch.setattr(gate_mod, "interrupt", fake_interrupt)
     return io
+
+
+def _pausing(monkeypatch):
+    """interrupt() as the first visit to a gate sees it: the graph stops there."""
+    def fake_interrupt(payload):
+        raise GraphInterrupt(())
+
+    monkeypatch.setattr(gate_mod, "interrupt", fake_interrupt)
 
 
 def _answers_in_turn(io, monkeypatch, *answers):
@@ -2075,8 +2518,10 @@ def test_every_gate_sends_a_json_safe_payload_for_its_field(gate_io, gate, field
     assert ("changes" in payload) == (gate == gate_mod.FINAL_GATE)
 
 
-def test_the_gate_saves_a_snapshot_before_it_pauses(gate_io):
-    gate_mod.human_gate(_gate_state(), "gate3_fit")
+def test_the_gate_saves_a_snapshot_before_it_pauses(gate_io, monkeypatch):
+    _pausing(monkeypatch)
+    with pytest.raises(GraphInterrupt):
+        gate_mod.human_gate(_gate_state(), "gate3_fit")
     (snap,) = (gate_io.logs / "r1").iterdir()
     assert snap.name.endswith("_gate3_fit.json")
     assert json.loads(snap.read_text(encoding="utf-8"))["fit_report"]["overall_fit"] == 0.5
@@ -2224,9 +2669,13 @@ def test_the_gate_never_changes_the_state_it_shows(gate_io):
     assert out["document"] is not state.document
 
 
-def test_the_snapshot_is_the_state_before_the_answer(gate_io):
+def test_the_snapshot_is_the_state_before_the_answer(gate_io, monkeypatch):
+    with monkeypatch.context() as first_visit:
+        _pausing(first_visit)
+        with pytest.raises(GraphInterrupt):
+            gate_mod.human_gate(_gate_state(), "gate2_evidence")
     gate_io.answer = {"decision": "reject", "feedback": "no"}
-    gate_mod.human_gate(_gate_state(), "gate2_evidence")
+    gate_mod.human_gate(_gate_state(), "gate2_evidence")          # the resume: answered, no second file
     (snap,) = (gate_io.logs / "r1").iterdir()
     assert json.loads(snap.read_text(encoding="utf-8"))["gate_feedback"] == []
 
@@ -2333,6 +2782,21 @@ def test_a_refused_answer_leaves_the_gate_open_for_a_good_one(snapshots):
     assert fb.decision == "approve"
 
 
+def test_a_re_asked_gate_writes_no_second_snapshot(snapshots):
+    """Catches one file per typo in the audit trail: the state has not changed since the pause (DEC-511)."""
+    graph = _chain(lambda state: gate_mod.human_gate(state, "gate1_requirements"),
+                   checkpointer=InMemorySaver(serde=make_serde()))
+    cfg = {"configurable": {"thread_id": "re-ask"}}
+    files = []
+    for step in (GraphState(run_id="r1", requirements=REQS), Command(resume={"decision": "aprove"}),
+                 Command(resume={"decision": "approve"})):
+        list(graph.stream(step, cfg, stream_mode="updates"))
+        files.append(len(list((snapshots / "r1").iterdir())))
+    assert files == [1, 1, 1]
+    (fb,) = _field(graph.get_state(cfg).values, "gate_feedback")
+    assert fb.decision == "approve"                                     # it did go through the re-ask
+
+
 def test_a_final_edit_through_a_real_graph_lands_in_the_checkpointed_state(snapshots, tmp_path):
     g = StateGraph(GraphState)
     g.add_node("gate", lambda state: gate_mod.human_gate(state, gate_mod.FINAL_GATE))
@@ -2360,9 +2824,12 @@ def test_a_final_edit_through_a_real_graph_lands_in_the_checkpointed_state(snaps
 def test_concurrent_gates_of_different_runs_keep_their_own_snapshots_and_answers(gate_io, monkeypatch):
     barrier = threading.Barrier(8, timeout=10)
     lock = threading.Lock()
+    paused = threading.local()
 
     def interrupt(payload):
         barrier.wait()
+        if paused.pause:
+            raise GraphInterrupt(())
         with lock:
             gate_io.payloads.append(payload)
         return {"decision": "approve", "feedback": payload["value"]["role_title"]}
@@ -2373,6 +2840,10 @@ def test_concurrent_gates_of_different_runs_keep_their_own_snapshots_and_answers
     def work(i):
         try:
             state = _gate_state(run_id=f"r{i}", requirements=Requirements(role_title=f"role-{i}"))
+            paused.pause = True
+            with pytest.raises(GraphInterrupt):                   # first visit: snapshot, then pause
+                gate_mod.human_gate(state, "gate1_requirements")
+            paused.pause = False
             results[i] = gate_mod.human_gate(state, "gate1_requirements")
         except Exception as exc:
             results[i] = exc
@@ -2672,6 +3143,94 @@ def test_every_guard_rejects_with_its_reason(edit, why):
     assert accepted == []
     (reason,) = rejected
     assert reason.startswith(edit.target_id) and why in reason
+
+
+@pytest.mark.parametrize("token", ["[name]", "[email]", "[phone]", "[link]", "[contact]"])
+def test_an_edit_that_would_write_a_contact_placeholder_is_rejected(token):
+    accepted, rejected = document._guard_edits(DocumentPatchSet(edits=[_edit(f"Databases 2 (SQL) {token}")]), _packet())
+    assert accepted == [] and "holds a contact placeholder" in rejected[0]
+
+
+# --- contact lines the parser filed under a graded section stay out of the prompts (DEC-507) ---
+_CONTACT_TOP = ["Jane Doe", "jane.doe@example.com | +44 7700 900123"]
+_SECRETS = ["Jane Doe", "jane.doe@", "7700 900123"]
+_MISFILED = {   # the PDF's lines under the header -> (what no prompt may hold, what stays, the lines the writer may edit)
+    "page-2 header between entries": (
+        ["Projects", "Churn Model | XGBoost", "\u2022 Predicted churn for a telecom client",
+         "Jane Doe | jane.doe@example.com | +44 7700 900123", "\u2022 Built dashboards for the sales team"],
+        [], ["Predicted churn for a telecom client", "Built dashboards for the sales team"],
+        {"projects.0.b0": "Predicted churn for a telecom client", "projects.1.b0": "Built dashboards for the sales team"}),
+    "page-2 header joined onto a bullet": (
+        ["Projects", "Churn Model | XGBoost", "\u2022 Predicted churn for a telecom client",
+         "Jane Doe jane.doe@example.com +44 7700 900123", "\u2022 Built dashboards for the sales team"],
+        [], ["Predicted churn for a telecom client", "Built dashboards for the sales team"],
+        {"projects.0.b1": "Built dashboards for the sales team"}),
+    "contact block after the skills": (
+        ["Skills", "Tools: Git, SQL", "Contact", "Flat 4, 12 Rose Street", "Raleigh, NC 27601"],
+        ["Flat 4", "Rose Street", "Raleigh", "27601"], ["Git", "SQL"], {"skills.0.i0": "Git"}),
+    "profile link beside Git": (
+        ["Skills", "Tools: Git, SQL", "github.com/janedoe jane.doe@example.com"],
+        ["janedoe"], ["Git", "SQL"], {"skills.0.i0": "Git"}),
+    "labelled rows inside the contact block": (
+        ["Skills", "Languages: Python", "Contact", "https://janedoe.dev", "Location: Raleigh", "Tools: Git, SQL"],
+        ["janedoe", "Raleigh"], ["Python", "Git", "SQL"], {"skills.3.i0": "Git", "skills.3.i1": "SQL"}),
+}
+
+
+def _parse_lines(monkeypatch, *lines) -> CVTree:
+    """The real parser over these PDF lines."""
+    monkeypatch.setattr(cv_extract_mod, "read_lines", lambda pdf: [cv_extract_mod.Line(raw, 0) for raw in lines])
+    return cv_extract_mod.parse_cv(Path("cv.pdf"))[0]
+
+
+@pytest.mark.parametrize("case", _MISFILED)
+def test_the_planner_never_sees_a_misfiled_contact_line(monkeypatch, case):
+    lines, secrets, kept, _ = _MISFILED[case]
+    tree = _parse_lines(monkeypatch, *_CONTACT_TOP, *lines)
+    text = document._render_for_planner(tree, [], DOC_REPORT, DOC_REQS)
+    assert [x for x in _SECRETS + secrets if x in text] == []
+    shown = {line.split(" :: ", 1)[1] for line in text.splitlines() if " :: " in line}
+    assert set(kept) <= shown
+
+
+@pytest.mark.parametrize("case", _MISFILED)
+def test_the_writer_is_neither_shown_nor_offered_a_misfiled_contact_line(monkeypatch, case):
+    lines, secrets, _, offered = _MISFILED[case]
+    tree = _parse_lines(monkeypatch, *_CONTACT_TOP, *lines)
+    state = _doc_state(cv_tree=tree, line_links=[], evidence=[])
+    section = lines[0].lower()
+    plan, _ = document._resolve_verdicts(tree, _verdicts((section, EditVerdict.REWRITE, "aim it at Python")))
+    (packet,) = document._build_packets(state, plan, {})
+    assert packet.original == offered
+    assert [x for x in _SECRETS + secrets if x in packet.text] == []
+
+
+@pytest.mark.parametrize("case", _MISFILED)
+def test_the_critic_never_sees_a_misfiled_contact_line(monkeypatch, case):
+    lines, secrets, kept, _ = _MISFILED[case]
+    tree = _parse_lines(monkeypatch, *_CONTACT_TOP, *lines)
+    full = render_markdown(tree)
+    assert "jane.doe@example.com" in full                            # the CV itself keeps it
+    door = Door(Critique(verdict=Verdict.PASS))
+    monkeypatch.setattr(critic, "structured_call", door)
+    critic.node(_critic_state(cv_tree=tree, document_patches=DocumentPatchSet(), document=Document(kind="cv", content=full)))
+    prompt = door.calls[0].user_input
+    assert [x for x in _SECRETS + secrets if x in prompt] == []
+    draft = prompt.split("DOCUMENT:\n")[-1]
+    assert [x for x in kept if x not in draft] == []
+
+
+@pytest.mark.parametrize("lines, text", [
+    (["Achievements", "Global Rank, 12345"], "Global Rank, 12345"),
+    (["Achievements", "2022 JEE Advanced, AIR 12345"], "2022 JEE Advanced, AIR 12345"),
+    (["Achievements", "2023 Wall Street Trading Challenge"], "2023 Wall Street Trading Challenge"),
+    (["Projects", "Login Guard | Redis", "\u2022 Blocked repeat logins for each IP", "address."],
+     "Blocked repeat logins for each IP address."),
+], ids=["rank", "exam", "street-name", "wrapped-address"])
+def test_a_real_line_that_looks_like_an_address_is_kept(monkeypatch, lines, text):
+    tree = _parse_lines(monkeypatch, *_CONTACT_TOP, *lines)
+    assert contact_free_text(tree) == {}
+    assert f":: {text}" in document._render_for_planner(tree, [], DOC_REPORT, DOC_REQS)
 
 
 def test_a_second_edit_for_the_same_line_is_rejected():
@@ -3013,6 +3572,64 @@ def test_cv_link_loads_its_parts_once_and_fails_loud_without_an_index(monkeypatc
         cv_link._get_parts()
 
 
+def test_cv_link_drops_leftovers_and_other_accounts_records_from_an_accounts_run(linker, on_file, monkeypatch):
+    """Catches a CV line linked to a deleted entry, whose text Document would then fetch (#145.1)."""
+    on_file({"id": "mine", "owner": "p-alice"}, {"id": "bob1", "owner": "p-bob"})
+    ids = ["project:seed1", "project:gone", "project:mine", "project:bob1"]
+    written = {"type": "project", "source": "build_profile"}
+    table = cv_match_mod.VectorTable(ids, ids, [{"type": "project"}, written, written, written],
+                                     cv_match_mod.np.zeros((4, 1)))
+    monkeypatch.setattr(cv_link, "_get_parts", lambda: ("embedder", "reranker", table))
+    linker.links = {n: _link(n, *found) for n, found in {
+        "projects.0.b0": ["project:gone"],
+        "projects.0.b1": ["project:gone", "project:seed1"],
+        "projects.1.b0": ["project:seed1", "project:gone"],
+        "experience.0.b0": ["project:mine", "project:bob1"]}.items()}
+
+    out = cv_link.node(GraphState(cv_path="/data/cvs/cv.pdf", profile_id="p-alice"))
+    assert [(l.node_id, l.status, l.source_ids, l.score) for l in out["line_links"]] == [
+        ("projects.0.b0", MatchStatus.UNMATCHED, [], 0.0),
+        ("projects.0.b1", MatchStatus.PARTIAL, ["project:seed1"], 0.0),      # the score was the dropped record's
+        ("projects.1.b0", MatchStatus.MATCHED, ["project:seed1"], 0.9),
+        ("experience.0.b0", MatchStatus.MATCHED, ["project:mine"], 0.9)]
+    unscoped = cv_link.node(GraphState(cv_path="/data/cvs/cv.pdf"))
+    assert unscoped["line_links"] == list(linker.links.values())
+
+
+def test_the_matcher_keeps_its_models_and_stores_between_runs_but_no_table(monkeypatch):
+    """Catches every account's profile text, deleted ones included, staying in memory until a restart (DEC-508)."""
+    Table, Search = cv_match_mod.VectorTable, cv_match_mod.EmbeddedRetriever
+    store, sandbox, loads, reads = object(), object(), [], []
+
+    def table(text):
+        return Table(["project:p1"], [text], [{"type": "project"}], cv_match_mod.np.zeros((1, 1)))
+
+    def load():
+        loads.append(1)
+        profile_table, bullets = table("loaded"), table("a bullet")
+        return ("embedder", "reranker", profile_table, bullets,
+                Search(store, "reranker", profile_table), Search(sandbox, "reranker", bullets))
+
+    def read_profile(from_store, embedder):
+        reads.append((from_store, embedder))
+        return table(f"read {len(reads)}"), None
+
+    monkeypatch.setattr(cv_link, "_parts", None)
+    monkeypatch.setattr(cv_match_mod, "load_matcher_parts", load)
+    monkeypatch.setattr(cv_match_mod, "_load_profile", read_profile)
+    monkeypatch.setattr(cv_match_mod, "build_bullet_index", lambda where, ids, rebuild: table("a bullet"))
+    first, second = cv_link._get_parts(), cv_link._get_parts()
+
+    assert loads == [1] and reads == [(store, "embedder")] * 2
+    kept = cv_link._parts
+    assert kept[:4] == ("embedder", "reranker", None, None)
+    assert [vars(k) for k in kept[4:]] == [{"store": store}, {"store": sandbox}]
+    for n, parts in enumerate((first, second), 1):
+        assert [type(p) for p in parts] == [str, str, Table, Table, Search, Search]
+        assert parts[2].docs == [f"read {n}"] and parts[4].table is parts[2]
+        assert (parts[4].store, parts[5].store) == (store, sandbox)
+
+
 # --- cv_link in depth (2026-10-13) ---------------------------------------------------------
 # A missing or broken CV fails before any model loads, the parts load once under
 # eight threads and a failed load is retried, and the real parser's tree on the
@@ -3132,6 +3749,42 @@ def test_critic_reviews_the_draft_against_the_injected_rubric(monkeypatch):
     assert {k: v for k, v in out.items() if k != "prompt_versions"} == {"critique": Critique(verdict=Verdict.PASS), "stage": Stage.VERIFIER}
 
 
+def test_the_critic_judges_the_draft_without_the_contact_details(monkeypatch):
+    """Catches the candidate's name, email, phone or address going to the model provider (DEC-501)."""
+    tree = _tree_with_contact_header()
+    header, projects = tree.root.children
+    header.children = [_n(f"header.{i}", NodeKind.ITEM, SectionType.HEADER, 2, "header", text) for i, text in
+                       enumerate(["Jane Doe", "jane.doe@example.com | +44 7700 900123", "12 Rose Street, Springfield"])]
+    projects.children[0].children.append(
+        _n("projects.0.b1", NodeKind.BULLET, SectionType.PROJECTS, 3, "projects.0", "Talk by Jane Doe at a data meetup"))
+    patches = _artifacts()["document_patches"]
+    full = render_markdown(apply_edits(tree, patches.edits))
+    state = _critic_state(cv_tree=tree, document_patches=patches, document=Document(kind="cv", content=full))
+    before = state.model_dump()
+    door = Door(Critique(verdict=Verdict.PASS))
+    monkeypatch.setattr(critic, "structured_call", door)
+    out = critic.node(state)
+
+    prompt = door.calls[0].user_input
+    private = ["Jane Doe", "jane.doe@example.com", "7700 900123", "Rose Street"]
+    assert all(p in full for p in private)
+    assert [p for p in private if p in prompt] == []
+    draft = prompt.split("DOCUMENT:\n")[-1]
+    assert "- Built a Python ETL pipeline" in draft and "- Talk by [name] at a data meetup" in draft
+    assert critic.CONTACT_WITHHELD in prompt                         # so it does not report them missing
+    assert "document" not in out and state.model_dump() == before    # the CV itself is unchanged
+
+
+def test_a_draft_without_contact_details_reaches_the_critic_unchanged(monkeypatch):
+    tree = _doc_tree()
+    full = render_markdown(tree)
+    door = Door(Critique(verdict=Verdict.PASS))
+    monkeypatch.setattr(critic, "structured_call", door)
+    critic.node(_critic_state(cv_tree=tree, document_patches=DocumentPatchSet(), document=Document(kind="cv", content=full)))
+    prompt = door.calls[0].user_input
+    assert prompt.endswith("DOCUMENT:\n" + full) and critic.CONTACT_WITHHELD not in prompt
+
+
 def test_critic_offline_verdict_is_read_per_call(fake_llm, monkeypatch):
     monkeypatch.delenv("FAKE_CRITIC_VERDICT", raising=False)
     assert critic.node(_critic_state())["critique"] == Critique(verdict=Verdict.PASS)
@@ -3189,6 +3842,128 @@ def test_every_agent_has_a_loadable_versioned_prompt():
     versions = all_prompt_versions()
     assert set(versions) == set(prompt_loader.pipeline_agents())      # sandbox agents are not logged by design
     assert all(isinstance(v, int) and v >= 1 for v in versions.values())
+
+
+# --- contact details kept out of prompts: gaps left by the DEC-501 / DEC-507 tests above (#147, #149) ---
+
+_PAGE_2_LINES = [*_CONTACT_TOP, "Projects",
+                 "Churn Model | XGBoost", "\u2022 Predicted churn",
+                 "Jane Doe | jane.doe@example.com | +44 7700 900123", "\u2022 Built dashboards",   # filed as an entry
+                 "ETL Tool | github.com/janedoe/etl", "\u2022 Moved data nightly",
+                 "jane.doe@example.com +44 7700 900123",                              # joined onto the bullet above
+                 "\u2022 Served retail teams"]
+
+
+@pytest.fixture
+def critic_door(monkeypatch):
+    door = Door(Critique(verdict=Verdict.PASS))
+    monkeypatch.setattr(critic, "structured_call", door)
+    return door
+
+
+def test_the_planner_is_told_where_contact_details_were_taken_out(monkeypatch):
+    """Catches a withheld line shown blank, or a project losing its title with its link (DEC-507, #149)."""
+    text = document._render_for_planner(_parse_lines(monkeypatch, *_PAGE_2_LINES), [], DOC_REPORT, DOC_REQS)
+    assert "  [projects.1] entry link=- [] :: (contact details, left out)\n" in text
+    assert "  [projects.2] entry link=- [] :: ETL Tool | [link]\n" in text
+    assert "    [projects.2.b0] bullet link=- [] :: Moved data nightly\n" in text
+
+
+def test_an_empty_line_is_not_shown_to_the_planner_as_withheld():
+    """Catches a blank PDF line read as hidden contact details (#154)."""
+    tree = _doc_tree()
+    next(n for n in cv_extract_mod.walk(tree.root) if n.node_id == "projects.0.b0").text = ""
+    text = document._render_for_planner(tree, [], DOC_REPORT, DOC_REQS)
+    assert "[projects.0.b0] bullet link=- [] :: \n" in text and "left out" not in text
+
+
+def test_a_packet_names_each_entry_without_a_placeholder(monkeypatch):
+    """Catches "under:" showing the raw contact line, or a "[link]" the writer could copy (DEC-507, #149)."""
+    tree = _parse_lines(monkeypatch, *_PAGE_2_LINES)
+    plan, _ = document._resolve_verdicts(tree, _verdicts(("projects", EditVerdict.REWRITE, "aim it")))
+    (packet,) = document._build_packets(_doc_state(cv_tree=tree, line_links=[], evidence=[]), plan, {})
+    assert list(packet.original) == ["projects.0.b0", "projects.1.b0", "projects.2.b1"]
+    assert [l for l in packet.text.splitlines() if l.startswith("  under: ")] == [
+        "  under: Churn Model | XGBoost", "  under: Projects", "  under: ETL Tool"]
+
+
+def test_a_section_whose_only_target_holds_contact_details_gets_no_packet(monkeypatch):
+    """Catches a paid writer call with no line to write once the one target is held back (DEC-507, #149)."""
+    tree = _parse_lines(monkeypatch, *_PAGE_2_LINES)
+    plan, _ = document._resolve_verdicts(tree, _verdicts(
+        ("projects", EditVerdict.REFINE, ""), ("projects.2", EditVerdict.REFINE, ""),
+        ("projects.2.b0", EditVerdict.REWRITE, "aim it")))
+    assert document._build_packets(_doc_state(cv_tree=tree, line_links=[]), plan, {}) == []
+
+
+def test_document_sends_no_contact_details_and_the_finished_cv_keeps_them(doc_env, monkeypatch):
+    """Catches a leak in either Document call, or the finished CV losing its contact lines (DEC-507, #149)."""
+    doc_env.door = Door(_verdicts(("projects", EditVerdict.REWRITE, "aim it")), DocumentPatchSet(edits=[
+        _edit(GOOD_LINE, target="projects.0.b0", ids=("p1",)),
+        _edit(GOOD_LINE, target="projects.2.b0", ids=("p1",))]))              # the held line: refused
+    out = document.node(_doc_state(cv_tree=_parse_lines(monkeypatch, *_PAGE_2_LINES), line_links=[]))
+    assert [c.agent for c in doc_env.door.calls] == [document.PLANNER, document.WRITER]
+    sent = "\n".join(c.user_input for c in doc_env.door.calls)
+    assert [s for s in [*_SECRETS, "github.com/janedoe"] if s in sent] == []
+    assert [e.target_id for e in out["document_patches"].edits] == ["projects.0.b0"]
+    content = out["document"].content
+    assert "### Jane Doe | jane.doe@example.com | +44 7700 900123\n" in content
+    assert "- Moved data nightly jane.doe@example.com +44 7700 900123\n" in content
+
+
+def test_an_edit_with_ordinary_square_brackets_is_accepted():
+    """Catches the placeholder guard refusing every bracketed word (DEC-507, #149)."""
+    accepted, rejected = document._guard_edits(DocumentPatchSet(edits=[_edit("Databases 2 [SQL]")]), _packet())
+    assert [e.new_text for e in accepted] == ["Databases 2 [SQL]"] and rejected == []
+
+
+def test_a_critic_draft_with_no_tree_is_still_masked(critic_door):
+    """Catches the fallback path sending the stored draft as it is, or without the note (DEC-501, #147)."""
+    critic.node(_critic_state(document=Document(
+        kind="cv", content="Reach jane.doe@example.com or +44 7700 900123. Built ETL.")))
+    assert critic_door.calls[0].user_input.endswith(
+        critic.CONTACT_WITHHELD + "DOCUMENT:\nReach [email] or [phone]. Built ETL.")
+
+
+def test_the_critics_changed_lines_are_masked(critic_door):
+    """Catches an email reaching the Critic through an edit's text or its reason (DEC-501, #147)."""
+    edit = _edit("Mailed reports to jane.doe@example.com", target="projects.0.b0", ids=()).model_copy(
+        update={"reason": "Asked by jane.doe@example.com"})
+    critic.node(_critic_state(cv_tree=_doc_tree(), document_patches=DocumentPatchSet(edits=[edit])))
+    prompt = critic_door.calls[0].user_input
+    assert "  now reads: Mailed reports to [email]\n  Document's reason: Asked by [email]\n" in prompt
+    assert "jane.doe" not in prompt
+
+
+def test_the_critic_is_sent_no_private_detail_beside_the_draft(critic_door):
+    """Catches the name or contact details reaching the model through evidence, fit report or an edit (#155, C29)."""
+    tree = _doc_tree()
+    H, name = SectionType.HEADER, "Jane Doe"
+    tree.root.children.insert(0, _n("header", NodeKind.SECTION, H, 1, "cv", "Header", "Header", [
+        _n("header.i0", NodeKind.ITEM, H, 2, "header", name)]))
+    private = f"{name} built ETL, see jane.doe@example.com or +44 7700 900123, https://janedoe.dev/work"
+    long = "x" * (critic.EVIDENCE_CHARS - 8) + " jane.doe@example.com"        # the cut falls inside the email
+    edit = _edit(f"Led by {name}", target="projects.0.b0", ids=("p1", "p2")).model_copy(update={"reason": private})
+    critic.node(_critic_state(
+        cv_tree=tree, document_patches=DocumentPatchSet(edits=[edit]),
+        evidence=[ProfileBlock(source_id="p1", content=private), ProfileBlock(source_id="p2", content=long)],
+        fit_report=FitReport(matches=[MatchResult(requirement="Python", kind="must_have", support=Support.STRONG,
+                                                  evidence_ids=["p1"], justification=private)])))
+    prompt = critic_door.calls[0].user_input
+    assert [s for s in (name, "jane.do", "7700 900123", "janedoe") if s in prompt] == []
+    masked = "[name] built ETL, see [email] or [phone], [link]"
+    assert prompt.count(masked) == 4                    # fit report, evidence, the cited record, the reason
+    assert "  now reads: Led by [name]\n" in prompt and "- p1: " in prompt
+
+
+def test_the_critic_refuses_a_cv_that_is_only_contact_details(critic_door):
+    """Catches a paid call with nothing to judge once the contact block is withheld (DEC-501, #147)."""
+    tree = _tree_with_contact_header()
+    tree.root.children = tree.root.children[:1]                    # the header alone
+    with pytest.raises(ValueError, match="empty document"):
+        critic.node(_critic_state(cv_tree=tree, document_patches=DocumentPatchSet(),
+                                  document=Document(kind="cv", content=render_markdown(tree))))
+    assert critic_door.calls == []
 
 
 # --- Critic / Verifier / Evaluation in depth (2026-10-13) ------------------------------------
@@ -3462,6 +4237,13 @@ def test_a_rejected_final_review_redoes_the_document_and_reopens_the_gate(pipeli
     assert p.trail[-1] == "evaluation"
 
 
+def test_a_gate_reopened_in_a_later_round_adds_its_own_snapshot(pipeline, snapshots):
+    pipeline(gates={"gate1_requirements": ["reject"]}).run(run_id="r1")
+    names = [p.name for p in (snapshots / "r1").iterdir()]
+    assert {g: sum(n.endswith(f"_{g}.json") for n in names) for g in GATE_PRODUCER} == {
+        "gate1_requirements": 2, "gate2_evidence": 1, "gate3_fit": 1, "gate4_document": 1}
+
+
 def test_a_rejected_gate_at_the_cap_is_no_longer_honoured(pipeline):
     p = pipeline(gates={"gate1_requirements": ["reject", "reject", "reject"]})
     final = p.run(max_revisions=1)
@@ -3569,13 +4351,11 @@ def test_a_gate_4_reject_after_a_critic_loop_spends_the_same_budget(pipeline):
     assert [x["value"]["content"] for x in pauses if x["gate"] == "gate4_document"] == ["draft 2", "draft 3"]
 
 
-@pytest.mark.xfail(strict=True, reason="bugs_audit_fixed.md #60 item 2: at the cap the run reaches gate 4 with "
-                                       "the Critic still saying revise, and the human isn't told")
 def test_the_final_review_shows_a_standing_critic_objection(pipeline):
     p = pipeline(critic_says=[Verdict.REVISE] * 10)
     _, pauses = _run_recording(p, max_revisions=1)
     review = [x for x in pauses if x["gate"] == "gate4_document"][-1]
-    assert "critique" in review and review["critique"]["verdict"] == "revise"
+    assert review["standing_verdict"]["critique"]["verdict"] == "revise"
 
 
 # ---------------------------------------------------------------------------
@@ -3717,10 +4497,35 @@ def test_the_gate_node_opens_the_gate_for_its_stage(monkeypatch):
         sup_mod.gate_node(GraphState(stage=Stage.CRITIC))
 
 
-@pytest.mark.xfail(strict=True, reason="bugs_audit_fixed.md #61: GateFeedback.decision is a free string")
 def test_an_unknown_gate_decision_is_never_read_as_approval():
     with pytest.raises(ValidationError):
         GateFeedback(gate="gate1_requirements", decision="maybe")
+
+
+@pytest.mark.parametrize("word", ["Reject", "rejected", "", "approve ", None])
+def test_a_gate_decision_is_one_of_exactly_three_words(word):
+    with pytest.raises(ValidationError):
+        GateFeedback(gate="gate1_requirements", decision=word)
+
+
+def test_the_state_the_gate_and_the_bridge_accept_the_same_three_words():
+    from backend.routes.runs import GateAnswer
+    for model in (GateFeedback, GateAnswer):
+        assert set(get_args(model.model_fields["decision"].annotation)) == gate_mod.VALID_DECISIONS, model
+    assert gate_mod.VALID_DECISIONS == {"approve", "edit", "reject"}
+
+
+@pytest.mark.parametrize("stage, gate", sorted(STAGE_GATE.items(), key=lambda kv: kv[1]))
+@pytest.mark.parametrize("reloaded", [False, True], ids=["as-built", "from-a-checkpoint"])
+def test_an_unreadable_answer_in_an_old_checkpoint_reopens_the_gate(stage, gate, reloaded):
+    """Catches "Reject" read as consent: a checkpoint is loaded without the model's check (#61)."""
+    old = GateFeedback.model_construct(gate=gate, decision="Reject", revision=0)
+    if reloaded:
+        serde = make_serde()
+        old = serde.loads_typed(serde.dumps_typed(old))
+    assert isinstance(old, GateFeedback) and old.decision == "Reject"
+    d = decide(GraphState(stage=stage, gate_feedback=[old]))
+    assert (d.next_node, d.redo) == ("gate", False)
 
 
 # --- Supervisor in depth (2026-10-13) --------------------------------------------------------
@@ -3782,6 +4587,25 @@ def test_decide_follows_its_spec_on_every_combination():
             wrong.append(((stage.value, c, v, a, rc), (d.next_node, d.redo), expected))
     assert wrong == [], wrong[:5]
     assert len(_TABLE) == len(Stage) * 3 * 3 * len(_ANSWERS) * 2
+
+
+@pytest.mark.parametrize("decision, revision, followed", [
+    ("approve", 0, True), ("approve", 2, True), ("approve", 5, True),
+    ("edit", 0, True), ("edit", 2, True), ("edit", 5, True),
+    ("reject", 0, True), ("reject", 1, True), ("reject", 2, False), ("reject", 5, False)])
+def test_only_a_reject_at_the_cap_is_not_followed(decision, revision, followed):
+    assert sup_mod.answer_honoured(decision, revision, 2) is followed
+
+
+def test_a_reject_is_redone_exactly_when_it_is_reported_as_followed():
+    seen = set()
+    for stage, c, v, a, rc in _TABLE:
+        if a != "reject-now" or stage not in STAGE_GATE or c is Verdict.REVISE or v is VerifyStatus.FAIL:
+            continue                                     # a standing verdict sends the run back by itself
+        followed = sup_mod.answer_honoured("reject", rc, _CAP)
+        assert decide(_table_state(stage, c, v, _ANSWERS[a], rc)).redo is followed, (stage, c, v, rc)
+        seen.add(followed)
+    assert seen == {True, False}
 
 
 def test_every_decision_is_a_routable_node_with_a_reason():
@@ -3894,12 +4718,10 @@ def test_every_gate_payload_carries_its_round_and_the_cap(gate_io):
     assert (payload["revision"], payload["max_revisions"]) == (1, 2)
 
 
-@pytest.mark.xfail(strict=True, reason="bugs_audit_fixed.md #27: a rejected gate 2's evidence stays in state, "
-                                       "so the redo can only add to what the human rejected")
 def test_a_rejected_gate_2s_evidence_is_replaced_by_the_redo(pipeline, monkeypatch):
     p = pipeline(gates={"gate2_evidence": ["reject"]})
     monkeypatch.setattr(profile, "node", lambda state: {
-        "evidence": [ProfileBlock(source_id=f"round{state.revision_count}", content="block")],
+        "evidence": ReplaceEvidence([ProfileBlock(source_id=f"round{state.revision_count}", content="block")]),
         "stage": Stage.PROFILE_ENRICH})
     p.graph = sup_mod.build_graph(checkpointer=InMemorySaver(serde=make_serde()))
     final = p.run()
@@ -3957,6 +4779,24 @@ def test_make_checkpointer_defaults_to_config_checkpoint_db(tmp_path, monkeypatc
         assert (tmp_path / "default.sqlite").resolve() in files      # resolved: macOS /var -> /private/var
     finally:
         cp.conn.close()
+
+
+def test_every_checkpoint_connection_overwrites_deleted_rows(tmp_path, monkeypatch):
+    """Catches a deleted CV's text staying readable in the file's free space (DEC-509)."""
+    real_connect = sqlite3.connect
+
+    def connect(*args, **kwargs):                 # some SQLite builds have it on already: start from off
+        conn = real_connect(*args, **kwargs)
+        conn.execute("PRAGMA secure_delete=OFF").fetchall()
+        return conn
+
+    monkeypatch.setattr(checkpointer_mod.sqlite3, "connect", connect)
+    for _ in range(2):                            # it is per connection, not stored in the file
+        cp = make_checkpointer(tmp_path / "cp.sqlite")
+        try:
+            assert cp.conn.execute("PRAGMA secure_delete").fetchone() == (1,)
+        finally:
+            cp.conn.close()
 
 
 def test_the_saver_can_be_used_from_a_worker_thread(tmp_path):
@@ -4334,8 +5174,13 @@ def test_a_non_integer_prompt_version_is_refused(prompt_dir, version):
         prompt_loader.load_prompt("a")                                # int(2.1) == 2, int(True) == 1
 
 
-@pytest.mark.xfail(strict=True, reason="audit #15 (bugs_audit_fixed.md): load_prompt is lru_cached, so an edited "
-                                       "prompt is not used until a restart")
+def test_two_agents_with_the_same_prompt_text_keep_their_own_name(prompt_dir):
+    """Catches a cache keyed on the text alone: one agent's prompt credited to another (DEC-512)."""
+    paths = {agent: _write_prompt(prompt_dir, agent, "version: 1\nsystem_prompt: same\n") for agent in ("a", "b")}
+    loaded = {agent: prompt_loader.load_prompt(agent) for agent in paths}
+    assert {agent: (p.name, p.path) for agent, p in loaded.items()} == {a: (a, path) for a, path in paths.items()}
+
+
 def test_an_edited_prompt_is_used_without_a_restart(prompt_dir):
     _write_prompt(prompt_dir, "a", "version: 1\nsystem_prompt: old\n")
     assert prompt_loader.system_prompt("a") == "old"
@@ -4419,7 +5264,7 @@ def test_a_live_close_records_every_final_answer_and_each_edited_line(learn_dir)
                _fb4("edit", 1, feedback="name the model", edited_payload={"content": EDITED, "draft": DRAFT})]
     final = final_review.close_run(_closing_values(*answers), owner="o", run_id="r9", live=True)
     assert final["learning"] == {"feedback_rows": 2, "corrections": 1}
-    stored = learning_store.load_learning("document")
+    stored = learning_store.load_learning("document", owner="o")
     assert [(f["decision"], f["revision"], f["feedback"], f["edited"]) for f in stored["feedback"]] == [
         ("reject", 0, "too generic", False), ("edit", 1, "name the model", True)]
     for row in stored["feedback"]:
@@ -4433,17 +5278,239 @@ def test_a_live_close_records_every_final_answer_and_each_edited_line(learn_dir)
     assert final["export"] is not None                                # an edit is an approval: the CV is saved
 
 
+def test_every_learning_row_names_its_owner(learn_dir):
+    final_review.close_run(_closing_values(
+        _fb4("reject", 0), _fb4("edit", 1, edited_payload={"content": EDITED, "draft": DRAFT})),
+        owner="o", run_id="r1", live=True)
+    stored = learning_store.account_memory("o")["document"]
+    assert [r["owner"] for r in stored["feedback"] + stored["corrections"]] == ["o", "o", "o"]
+
+
+@pytest.mark.parametrize("owner", ["", "  ", None])
+def test_a_run_without_an_owner_teaches_nothing_and_still_saves_the_cv(learn_dir, owner):
+    final = final_review.close_run(_closing_values(_fb4("edit", 0, edited_payload={"content": EDITED, "draft": DRAFT})),
+                                   owner=owner, run_id="r1", live=True)
+    assert final["learning"].startswith("skipped")
+    assert not learn_dir.exists()
+    assert (config.OUTPUTS_DIR / final["export"]["md"]).read_text(encoding="utf-8") == EDITED
+
+
+# --- closing a run twice (DEC-518); the crash and later-day cases are in test_backend_auth.py ---
+_TWICE = _fb4("edit", 1, edited_payload={      # one edit that makes the same correction in two places
+    "draft": "- Cut costs\n- Ran reports\n- Cut costs",
+    "content": "- Cut costs by half\n- Ran reports\n- Cut costs by half"})
+
+
+def _close_edited(run_id="r1"):
+    return final_review.close_run(_closing_values(_fb4("reject", 0), _TWICE), owner="o", run_id=run_id, live=True)["learning"]
+
+
+def _saved(run_id):
+    rows = learning_store.account_memory("o")["document"]
+    return tuple(sum(r["run_id"] == run_id for r in rows[kind]) for kind in ("feedback", "corrections"))
+
+
+def test_two_identical_corrections_in_one_edit_are_both_kept_once_each(learn_dir):
+    for _ in range(2):
+        assert _close_edited() == {"feedback_rows": 2, "corrections": 2}
+        assert _saved("r1") == (2, 2)
+
+
+def test_closing_again_adds_exactly_the_rows_that_are_missing(learn_dir):
+    _close_edited()
+    folder = learn_dir / "accounts" / "o" / "document"
+    corrections, feedback = folder / "corrections.json", folder / "feedback.jsonl"
+    first = json.loads(corrections.read_text(encoding="utf-8"))[0]
+    first_line = feedback.read_text(encoding="utf-8").splitlines()[0]
+    corrections.write_text(json.dumps([first]), encoding="utf-8")       # only the first row of each is on file
+    feedback.write_text(first_line + "\n", encoding="utf-8")
+    assert _close_edited() == {"feedback_rows": 2, "corrections": 2}
+    rows = learning_store.account_memory("o")["document"]
+    assert len(rows["corrections"]) == 2 and rows["corrections"][0] == first
+    assert rows["corrections"][1]["correction_id"] != first["correction_id"]
+    assert [r["decision"] for r in rows["feedback"]] == ["reject", "edit"]
+
+
+def test_another_runs_equal_rows_do_not_count_as_saved(learn_dir):
+    _close_edited("r1")
+    assert _close_edited("r2") == {"feedback_rows": 2, "corrections": 2}
+    assert _saved("r1") == _saved("r2") == (2, 2)
+
+
+@pytest.mark.parametrize("name, text", [
+    ("feedback.jsonl", '{"run_id": "r1", "gate"\n'), ("feedback.jsonl", '"only text"\n'),
+    ("feedback.jsonl", '{"run_id": "r1", "gate": []}\n'),
+    ("corrections.json", "{not json"), ("corrections.json", '["only text"]')],
+    ids=["torn-feedback", "feedback-not-a-record", "feedback-gate-is-a-list", "torn-corrections",
+         "correction-not-a-record"])
+def test_damaged_agent_memory_does_not_stop_an_approved_run_from_closing(learn_dir, name, text):
+    folder = learn_dir / "accounts" / "o" / "document"
+    folder.mkdir(parents=True)
+    (folder / name).write_text(text, encoding="utf-8")
+    final = final_review.close_run(_closing_values(_fb4("approve")), owner="o", run_id="r1", live=True)
+    assert final["export"] is not None and final["learning"] == {"feedback_rows": 1, "corrections": 0}
+    last = (folder / "feedback.jsonl").read_text(encoding="utf-8").splitlines()[-1]
+    assert json.loads(last)["run_id"] == "r1"
+    assert (folder / name).read_text(encoding="utf-8").startswith(text)      # the damaged part is not thrown away
+
+
+def test_a_half_written_line_does_not_double_the_rows_beside_it(learn_dir):
+    # A damaged line is skipped alone (DEC-715), so the run's good rows still count as saved.
+    _close_edited()
+    feedback = learn_dir / "accounts" / "o" / "document" / "feedback.jsonl"
+    with feedback.open("a", encoding="utf-8") as fh:
+        fh.write('{"run_id": "r1", "gate"')
+    assert _close_edited() == {"feedback_rows": 2, "corrections": 2}
+    assert _saved("r1") == (2, 2)
+
+
+def test_damaged_corrections_do_not_cost_an_edited_run_its_report(learn_dir):
+    folder = learn_dir / "accounts" / "o" / "document"
+    folder.mkdir(parents=True)
+    (folder / "corrections.json").write_text("{not json", encoding="utf-8")
+    final = final_review.close_run(_closing_values(_fb4("edit", 0, edited_payload={"content": EDITED, "draft": DRAFT})),
+                                   owner="o", run_id="r1", live=True)
+    assert final["export"] is not None
+    assert final["learning"].startswith("incomplete")
+    assert (folder / "corrections.json").read_text(encoding="utf-8") == "{not json"      # left for a person to repair
+
+
+def _exported(owner: str, *names: str) -> None:
+    folder = config.OUTPUTS_DIR / owner
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        (folder / name).write_text("x", encoding="utf-8")
+
+
+def test_the_first_export_day_is_the_runs_own_earliest_real_date(learn_dir):
+    """Catches a date taken from another run or account, or from a newer copy, or a crash on an odd name (DEC-518)."""
+    _exported("o", "2026-03-05_r1_cv.md", "2026-03-02_r1_cv.txt", "0000-00-00_r1_cv.md", "2026-01-01_r10_cv.md")
+    _exported("p", "2026-01-01_r1_cv.md")
+    assert final_review._first_export_day("o", "r1", "cv") == datetime(2026, 3, 2)
+    assert final_review._first_export_day("o", "r2", "cv") is None
+    assert final_review._first_export_day("nobody", "r1", "cv") is None
+
+
+def test_the_first_export_day_ignores_a_run_whose_name_starts_the_same(learn_dir):
+    """Catches `--thread demo` saved under the date of `--thread demo_2` (#154 item 5)."""
+    _exported("cli", "2026-01-01_demo_2_cv.md")
+    assert final_review._first_export_day("cli", "demo", "cv") is None
+    assert final_review._first_export_day("cli", "demo_2", "cv") == datetime(2026, 1, 1)
+
+
+def test_a_second_close_finds_the_first_copy_by_the_name_the_export_gave_it(learn_dir):
+    """Catches the name rule here and in export_document drifting apart: a later close would leave two CVs (DEC-518)."""
+    values = _closing_values(_fb4("approve"))                             # role title "Data Engineer"
+    first = final_review.close_run(values, owner="o", run_id="r1", live=False)["export"]
+    folder = config.OUTPUTS_DIR / "o"
+    for path in list(folder.iterdir()):
+        path.rename(folder / f"2026-01-01{path.name[10:]}")                # as if saved on an earlier day
+    second = final_review.close_run(values, owner="o", run_id="r1", live=False)["export"]
+    assert {k: v.replace(v.split("/")[1][:10], "2026-01-01") for k, v in first.items()} == second
+    assert len(list(folder.iterdir())) == 2
+
+
+# --- learning/store.py: one account's memory is its own (DEC-700, DEC-701) -------------------
+def _teach(owner, word):
+    learning_store.save_exemplar("document", f"{word} in", f"{word} out", owner=owner)
+    learning_store.save_correction("document", f"{word} before", f"{word} after", "why", owner=owner)
+    learning_store.append_feedback("document", {"note": f"{word} note"}, owner=owner)
+
+
+def _words(memory) -> dict:
+    """Whose rows each list holds, by the word they were taught with."""
+    return {"exemplars": [r["input_context"].split()[0] for r in memory["exemplars"]],
+            "corrections": [r["before"].split()[0] for r in memory["corrections"]],
+            "feedback": [r["note"].split()[0] for r in memory["feedback"]]}
+
+
+def _each(*words) -> dict:
+    return {kind: list(words) for kind in ("exemplars", "corrections", "feedback")}
+
+
+def test_two_accounts_never_see_each_others_learning(learn_dir):
+    for owner, word in ((None, "seed"), ("p-a", "alice"), ("p-ab", "bob")):
+        _teach(owner, word)
+    assert _words(learning_store.load_learning("document", "p-a")) == _each("seed", "alice")
+    assert _words(learning_store.load_learning("document", "p-ab")) == _each("seed", "bob")
+    assert _words(learning_store.load_learning("document")) == _each("seed")           # no owner: shared rows only
+    assert _words(learning_store.load_learning("document", "p-new")) == _each("seed")
+    export = learning_store.account_memory("p-a")
+    assert list(export) == ["document"] and _words(export["document"]) == _each("alice")     # its own, no seeds
+    assert learning_store.account_memory("p-new") == {}
+
+
+def test_a_shared_row_an_old_live_run_wrote_is_shown_to_no_account(learn_dir):
+    # From before accounts had folders: it may be another person's.
+    learning_store.save_correction("document", "seed before", "after", "why")
+    learning_store.save_correction("document", "old before", "after", "why", extra={"run_id": "r0"})
+    rows = learning_store.load_learning("document", "p-a")["corrections"]
+    assert [r["before"] for r in rows] == ["seed before"]
+
+
+@pytest.mark.parametrize("owner", ["", "../x", "a/b", ".", "a b", "p-a\n", "x" * 65])
+def test_an_unusable_account_id_raises_and_writes_nothing(learn_dir, tmp_path, owner):
+    calls = {
+        "save_exemplar": lambda: learning_store.save_exemplar("document", "i", "o", owner=owner),
+        "save_correction": lambda: learning_store.save_correction("document", "a", "b", "r", owner=owner),
+        "save_correction, in extra": lambda: learning_store.save_correction("document", "a", "b", "r", extra={"owner": owner}),
+        "append_feedback": lambda: learning_store.append_feedback("document", {"n": 1}, owner=owner),
+        "append_feedback, in the record": lambda: learning_store.append_feedback("document", {"owner": owner}),
+        "load_learning": lambda: learning_store.load_learning("document", owner),
+        "account_memory": lambda: learning_store.account_memory(owner),
+        "remove_account_memory": lambda: learning_store.remove_account_memory(owner),
+    }
+    for name, call in calls.items():
+        with pytest.raises(ValueError):
+            call()
+            pytest.fail(f"{name} accepted {owner!r}")
+    assert list(tmp_path.rglob("*")) == []
+
+
+def test_removing_an_accounts_memory_leaves_the_others_and_the_seeds(learn_dir):
+    for owner, word in ((None, "seed"), ("p-a", "alice"), ("p-ab", "bob")):
+        _teach(owner, word)
+    assert learning_store.remove_account_memory("p-a") is True
+    assert not (learn_dir / "accounts" / "p-a").exists() and learning_store.account_memory("p-a") == {}
+    assert _words(learning_store.load_learning("document", "p-ab")) == _each("seed", "bob")
+    assert _words(learning_store.load_learning("document")) == _each("seed")
+    assert learning_store.remove_account_memory("p-a") is False              # nothing left to remove
+
+
+def test_a_half_written_feedback_line_is_left_out_counted_and_never_joined_to_the_next(learn_dir):
+    """Catches one torn line costing the account its whole memory, or swallowing the next note (DEC-715)."""
+    _teach("p-a", "alice")
+    path = learn_dir / "accounts" / "p-a" / "document" / "feedback.jsonl"
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write('{"note": "torn')                                            # a full disk: no final newline
+    memory = learning_store.account_memory("p-a")
+    assert set(memory) == {"document", "error"} and _words(memory["document"]) == _each("alice")
+    assert memory["error"].startswith("1 damaged part(s)")
+
+    learning_store.append_feedback("document", {"note": "bob note"}, owner="p-a")
+    memory = learning_store.account_memory("p-a")
+    assert [r["note"] for r in memory["document"]["feedback"]] == ["alice note", "bob note"]
+    assert memory["error"].startswith("1 damaged part(s)")                    # the torn line itself is still on file
+
+
+def test_a_feedback_note_with_a_unicode_line_break_reads_back(learn_dir):
+    note = "first\u2028second\u2029third\x85fourth"                        # str.splitlines() breaks at all three
+    learning_store.append_feedback("document", {"note": note}, owner="p-a")
+    learning_store.append_feedback("document", {"note": "next"}, owner="p-a")
+    assert [r["note"] for r in learning_store.load_learning("document", "p-a")["feedback"]] == [note, "next"]
+
+
 def test_an_edit_without_a_note_gets_the_default_reason(learn_dir):
     final_review.close_run(_closing_values(_fb4("edit", 0, edited_payload={"content": EDITED, "draft": DRAFT})),
                            owner="o", run_id="r1", live=True)
-    (corr,) = learning_store.load_learning("document")["corrections"]
+    (corr,) = learning_store.load_learning("document", owner="o")["corrections"]
     assert corr["reason"] == "edited by the candidate at the final review"
 
 
 def test_an_approval_teaches_feedback_only(learn_dir):
     final = final_review.close_run(_closing_values(_fb4("approve")), owner="o", run_id="r1", live=True)
     assert final["learning"] == {"feedback_rows": 1, "corrections": 0}
-    assert learning_store.load_learning("document")["corrections"] == []
+    assert learning_store.load_learning("document", owner="o")["corrections"] == []
 
 
 @pytest.mark.parametrize("answers, live", [([], True), ([_fb4("approve")], False)], ids=["never-answered", "offline"])
@@ -4460,13 +5527,14 @@ def test_the_loop_end_to_end_a_gate_4_edit_becomes_a_layer_3_lesson(gate_io, lea
     values = {**state.model_dump(), "gate_feedback": out["gate_feedback"], "document": out["document"]}
     final = final_review.close_run(values, owner="o", run_id="r1", live=True)
     assert final["review"]["edited"] and final["learning"]["corrections"] == 1
-    lesson = context_builder._format([], learning_store.load_learning("document")["corrections"])
+    lesson = context_builder._format([], learning_store.load_learning("document", owner="o")["corrections"])
     assert "was: Built a churn model" in lesson
     assert "now: Built a churn model with XGBoost at 0.81 AUC (name the model)" in lesson
 
 
 # --- learning/context_builder.py: the loop's read side -----------------------
-REAL_LEARNING_AGENTS = (sorted(p.name for p in config.KB_LEARNING_DIR.iterdir() if p.is_dir())
+REAL_LEARNING_AGENTS = (sorted(p.name for p in config.KB_LEARNING_DIR.iterdir()
+                               if p.is_dir() and p.name != "accounts")      # people's own memory, not an agent (DEC-700)
                         if config.KB_LEARNING_DIR.is_dir() else [])
 
 
@@ -4646,19 +5714,18 @@ def test_profile_a_requirement_the_model_left_out_still_gets_its_gap_question(mo
     assert "SQL" in [q.requirement for q in out["gap_questions"]]
 
 
-@pytest.mark.xfail(strict=True, reason="bugs_audit_fixed.md #14 face 1: enrich drops an answer the model left out")
-def test_enrich_never_loses_an_answer_the_model_left_out(monkeypatch, saved):
-    """Catches a human's typed answer disappearing because the model polished only one of two."""
+def test_enrich_logs_a_count_for_an_answer_the_model_left_out(monkeypatch, saved):
+    """Catches a typed answer vanishing without a trace, or its text reaching the log (#14, decided 2026-10-09)."""
+    lines = []
+    monkeypatch.setattr(profile, "log", lines.append)
     monkeypatch.setattr(profile, "structured_call", Door(ProfileEnrichment(polished=[
         GapAnswerPolish(requirement="SQL", gap_question="What scale was it?", answer="40M rows",
                         polished_answer="Queried 40M-row tables.")])))
-    try:
-        profile.enrich(GraphState(gap_questions=GAP_QS, gap_answers={"SQL": "40M rows", "Spark": "two jobs"}))
-    except ValueError as exc:
-        assert "Spark" in str(exc)
-        return
+    profile.enrich(GraphState(gap_questions=GAP_QS, gap_answers={"SQL": "40M rows", "Spark": "two jobs"}))
     ((entries, _),) = saved
-    assert {e["requirement"] for e in entries} == {"SQL", "Spark"}
+    assert [e["requirement"] for e in entries] == ["SQL"]
+    assert any("returned nothing for 1 answered question" in line for line in lines)
+    assert not any("two jobs" in line for line in lines)
 
 
 def test_an_empty_plan_keeps_every_line_and_pays_no_writer(doc_env):
@@ -5082,7 +6149,7 @@ _WORLD_LINKS = [_link("projects.0.b0", "skill_000"), _link("projects.0.b1", "ski
 
 
 class _WorldRetriever:
-    def hybrid(self, collection, query, k=5, fetch=20, where=None):
+    def hybrid(self, collection, query, k=5, fetch=20, where=None, allowed=None):
         return [Hit(id=i, document=d, metadata={"type": t}, score=1.0, distance=0.0)
                 for i, d, t in _WORLD_HITS.get(where["type"]["$in"][0], [])[:k]]
 
@@ -5158,6 +6225,67 @@ def test_together_a_run_reaches_done_asking_each_agent_once_in_order(together):
     assert _field(values, "stage") is Stage.DONE
     assert together.asked() == TOGETHER_HAPPY
     assert _field(values, "eval_record") is not None
+
+
+# --- a rejected gate, through every real agent (DEC-504, DEC-505) ----------------------------
+_SENT_BACK = "zebra-7: the seniority is wrong"
+
+
+def _run_rejecting(together, gate: str):
+    """One run of every real agent; `gate` is rejected once with _SENT_BACK, everything else approved."""
+    graph = sup_mod.build_graph(checkpointer=InMemorySaver(serde=make_serde()))
+    cfg = {"configurable": {"thread_id": "reject-once"}, "recursion_limit": 200}
+    payload = GraphState(run_id="r-reject", job_description=TOGETHER_JD, cv_path="/cvs/cv.pdf", max_revisions=2)
+    rejected = False
+    for _ in range(20):
+        pause = None
+        for update in graph.stream(payload, cfg, stream_mode="updates"):
+            if "__interrupt__" in update:
+                pause = update["__interrupt__"][0].value
+        if pause is None:
+            return graph.get_state(cfg).values
+        answer = {"decision": "approve"}
+        if pause["gate"] == gate and not rejected:
+            rejected, answer = True, {"decision": "reject", "feedback": _SENT_BACK}
+        elif pause["gate"] == "gate2_evidence":
+            answer["gap_answers"] = {"SQL": TOGETHER_ANSWER}
+        payload = Command(resume=answer)
+    raise AssertionError("the run never ended")
+
+
+@pytest.mark.parametrize("agent, gate", [("jd_analysis", "gate1_requirements"), ("profile", "gate2_evidence"),
+                                         ("matching", "gate3_fit")])
+def test_together_a_reject_reason_reaches_only_the_agent_that_redoes_the_work(together, agent, gate):
+    """Catches the reason lost between gate and redo, or reaching a later agent as if it were a fact (DEC-504)."""
+    values = _run_rejecting(together, gate)
+    assert _field(values, "stage") is Stage.DONE
+    first, second = together.prompts(agent)
+    assert second.startswith(first) and _SENT_BACK in second[len(first):]
+    assert [c.agent for c in together.calls if _SENT_BACK in c.prompt] == [agent]
+
+
+def test_together_the_first_draft_is_not_told_it_was_reviewed(together):
+    """Catches the first writer call told "this draft was reviewed and sent back" after a gate-3 reject (DEC-519)."""
+    _run_rejecting(together, "gate3_fit")
+    prompts = together.prompts(document.WRITER)
+    assert prompts and not any(document.REVISION_HEADER in p for p in prompts)
+
+
+def test_together_a_redone_draft_is_told_why_it_was_sent_back(together):
+    """Catches the gate-4 reason, or the whole notes block, missing from the redo's writer calls (#76 item 1)."""
+    _run_rejecting(together, "gate4_document")
+    prompts = together.prompts(document.WRITER)
+    assert [document.REVISION_HEADER in p for p in prompts] == [False, False, True, True]
+    assert [_SENT_BACK in p for p in prompts] == [False, False, True, True]
+
+
+def test_a_run_holding_an_unreadable_answer_asks_the_reviewer_again(pipeline):
+    """Catches the real graph running Profile on requirements nobody approved (DEC-505, #61)."""
+    p = pipeline()
+    bad = GateFeedback.model_construct(gate="gate1_requirements", decision="Reject", revision=0)
+    final = p.run(stage=Stage.PROFILE, gate_feedback=[bad])
+    assert p.trail[:2] == ["gate:gate1_requirements", "profile"]
+    assert [f.decision for f in _field(final, "gate_feedback") if f.gate == "gate1_requirements"] == ["Reject", "approve"]
 
 
 def test_together_profile_and_matching_work_on_exactly_what_jd_analysis_found(together):
@@ -5301,7 +6429,7 @@ def test_together_an_answer_enrich_saves_is_evidence_for_the_next_profile_run(fa
     assert meta["type"] in {t for types, _ in profile.QUOTAS for t in types}
 
     class IndexRetriever:                                       # the next run reads what was indexed
-        def hybrid(self, collection, query, k=5, where=None):
+        def hybrid(self, collection, query, k=5, where=None, allowed=None):
             types = where["type"]["$in"]
             return [Hit(id=i, document=t, metadata=m, score=1.0, distance=0.0)
                     for c, i, t, m in store.rows if c == collection and m["type"] in types][:k]
@@ -5315,13 +6443,12 @@ def test_together_an_answer_enrich_saves_is_evidence_for_the_next_profile_run(fa
 # Gates, durability and the CLI drivers, third pass (2026-10-14, Instruction-test.md §5.3, §5.4, §5.18)
 # ===========================================================================
 # - §5.3's key test: a gate node runs twice (once to pause, once on resume), so
-#   anything before interrupt() happens twice. The snapshot does (#48, pinned).
+#   anything before interrupt() happens twice. The snapshot is taken as it pauses (#48).
 # - §5.4: durability across a REAL process exit. The earlier restart tests close the
 #   SQLite connection inside one process; here one process pauses and exits, and
 #   another resumes from the file alone.
 # - §5.18: scripts/run_graph.py and scripts/run_gated_graph.py, which no test ran.
 #   Found: bugs_audit_fixed.md #81 item 1 (the two drivers close a run differently).
-@pytest.mark.xfail(strict=True, reason="bugs_audit_fixed.md #48: a gate writes its snapshot again when it resumes")
 def test_each_gate_writes_its_snapshot_once_across_its_pause_and_resume(pipeline, monkeypatch):
     """Catches a side effect placed before interrupt(): the resumed node replays it."""
     written = []

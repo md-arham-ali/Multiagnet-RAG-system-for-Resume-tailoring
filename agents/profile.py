@@ -12,11 +12,11 @@ import threading
 
 import config
 
-from agents.base import run_profile_id, structured_call
+from agents.base import reject_note, run_profile_id, structured_call
 from utils.prompt_loader import all_prompt_versions
 from utils.trace import log
 from state.state import ProfileAssessment, Support, GapQuestion, ProfileEnrichment
-from learning.profile_store import foreign_entry_ids, is_foreign, save_gap_answers
+from learning.profile_store import entry_scope, may_use, save_gap_answers, stored_gap_answers
 
 from state.state import GraphState, ProfileBlock, ReplaceEvidence, Stage
 
@@ -64,14 +64,20 @@ def _key(text: str) -> str:
 # wording as agents/matching.py's, and prompts/profile/system.yaml v4 names it.
 NOTHING_RETRIEVED = "- (no evidence retrieved)"
 
-# How many extra hits a scoped retrieval asks for, to make up for other accounts'
-# entries it then drops, so a quota is still filled from this account's data.
-FOREIGN_FETCH_CAP = 20
+# A redo retrieves the same records (same requirements, same index), so the reason can
+# only change the grades and the questions.
+_REDO_GUIDANCE = (
+    "The reason is not evidence. Grade the requirements it concerns again, from the EVIDENCE "
+    "above only, and never raise a grade because of what the reason claims. If it mentions "
+    "experience the evidence does not show, do not grade that requirement strong: ask a gap "
+    "question about it, so the candidate can give the details."
+)
 
 QUOTAS = [
     (["project", "work_experience"], 3),   
     (["skill"], 2),                        
     (["achievement", "coursework"], 1),    
+    (["education", "extracurricular"], 1),     # a degree or leadership requirement (#64 item 5)
     (["gap_answer"], 1),
 ]
 
@@ -118,12 +124,19 @@ def node(state: GraphState) -> dict:
     # Account scope (backend/bugs.md "2026-10-09 (design)" §3, bugs_audit_fixed.md
     # #73 item 7). One `profile` collection holds the shared seed records AND every
     # account's own entries, so without this, B's run used A's gap answers and
-    # Build-Profile entries as evidence. A scoped run drops other accounts' entries
-    # from every hit list; an unscoped run (CLI, tests) reads as before.
+    # Build-Profile entries as evidence. A scoped run leaves other accounts' entries out
+    # before the search ranks: dropped afterwards, they had already used up its places and
+    # hid the account's own (#153). An unscoped run (CLI, tests) reads as before.
+    # A user-written record with no entry on file is dropped too: a deleted entry
+    # whose vector survived is nobody's to use (#145.1). So the filter runs on
+    # every scoped run, not only when some other account has entries.
     profile_id = run_profile_id(state)
-    foreign = foreign_entry_ids(profile_id) if profile_id else set()
-    extra = min(len(foreign), FOREIGN_FETCH_CAP)
-    dropped = 0
+    visible, foreign = entry_scope(profile_id) if profile_id else (set(), set())
+    scope = {"allowed": lambda id_, meta: may_use(id_, meta, visible, foreign)} if profile_id else {}
+    # Answers this account gave in earlier runs, newest per requirement. Looked up, not
+    # searched: search could rank one too low, and the same question came back (#14).
+    answered = {_key(req): (index_id, text)
+                for req, index_id, text in (stored_gap_answers(profile_id) if profile_id else [])}
 
     # Once, here: the first retrieval of the run pays for the models, and the
     # no-requirements return above never does.
@@ -132,15 +145,22 @@ def node(state: GraphState) -> dict:
     for req in state.requirements.requirements:
         # to retrieve profie blocks 
         by_req[req.text]=[]
+        if _key(req.text) in answered:
+            index_id, text = answered[_key(req.text)]
+            if index_id not in seen:
+                seen.add(index_id)
+                evidence.append(ProfileBlock(source_id=index_id, content=text,
+                                             category="gap_answer", skills=[]))
         for types,n in QUOTAS:
             hits = retriever.hybrid(
-            "profile", req.text, k=n + extra,
+            "profile", req.text, k=n,
             where={"type": {"$in": types}},
+            **scope,
             )
-            if foreign:
-                own = [h for h in hits if not is_foreign(h.id, foreign)]
-                dropped += len(hits) - len(own)
-                hits = own[:n]
+            if profile_id:
+                # Asked again on what came back: an entry indexed by another account while
+                # the search ran was not there to be left out.
+                hits = [h for h in hits if may_use(h.id, h.metadata, visible, foreign)]
 
             for h in hits:
                 # One block can hit for several requirements. by_req still gets it
@@ -154,11 +174,8 @@ def node(state: GraphState) -> dict:
                         category=h.metadata.get("type"),
                         skills=[]
                     ))
-                by_req[req.text].append(h.document)
-
-    if dropped:
-        # A count only: logs carry ids and counts, never another account's text.
-        log(f"profile: dropped {dropped} hit(s) belonging to other accounts")
+                if h.id != answered.get(_key(req.text), ("",))[0]:     # already shown as ANSWERED BEFORE
+                    by_req[req.text].append(h.document)
 
     # by_req -> one readable block per requirement for the LLM
     blocks = []
@@ -171,8 +188,11 @@ def node(state: GraphState) -> dict:
         # the one the human is never asked about. Said explicitly, in the same words
         # agents/matching.py uses, so the two graders read the same sentence.
         lines = "\n".join(f"- {d}" for d in docs) if docs else NOTHING_RETRIEVED
-        blocks.append(f"REQUIREMENT: {req_text}\nEVIDENCE:\n{lines}")
-    prompt_text = "\n\n".join(blocks)
+        before = answered.get(_key(req_text))
+        before_line = f"ANSWERED BEFORE: {' '.join(before[1].split())}\n" if before else ""
+        blocks.append(f"REQUIREMENT: {req_text}\n{before_line}EVIDENCE:\n{lines}")
+    note = reject_note(state, "gate2_evidence", _REDO_GUIDANCE)
+    prompt_text = "\n\n".join(blocks) + note
     assessment = structured_call("profile", prompt_text, ProfileAssessment, fake_json=_FAKE_JSON)
 
     # Loop OUR requirements and look the model's grade up by normalised key -
@@ -184,6 +204,10 @@ def node(state: GraphState) -> dict:
     graded = {_key(a.requirement): a for a in assessment.assessments}
     gap_questions = []
     for req in state.requirements.requirements:
+        # Already answered in an earlier run: never ask again, whatever the model says.
+        # Not after a reject with a reason, which may be asking for exactly that.
+        if _key(req.text) in answered and not note:
+            continue
         a = graded.get(_key(req.text))
         if a is None:
             # Not graded at all. Treat as unsupported and say so, rather than
@@ -257,6 +281,13 @@ def enrich(state: GraphState) -> dict:
         ProfileEnrichment,
         fake_json = _ENRICH_FAKE_JSON,
         )
+
+    # The model's list is trusted (DEC-051), but an answer it left out should not vanish
+    # without a trace. A count only: the text is the candidate's.
+    returned = {_key(p.requirement) for p in result.polished}
+    lost = sum(1 for r, a in state.gap_answers.items() if (a or "").strip() and _key(r) not in returned)
+    if lost:
+        log(f"profile_enrich: the model returned nothing for {lost} answered question(s); not saved")
 
     # An empty polished_answer is MEANINGFUL, not missing. It is how the prompt
     # says "declined / too vague / hasn't done this". Skip those so a refusal

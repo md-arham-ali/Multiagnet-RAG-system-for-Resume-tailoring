@@ -15,7 +15,9 @@ from dataclasses import dataclass
 import config
        
 from utils.bullet_rules import check_line, describe_line_rules  
-from utils.cv_handling.cv_edit import apply_edits, index_nodes, render_markdown
+from utils.cv_handling.cv_edit import (
+    CONTACT_TOKEN, apply_edits, contact_free_text, drop_tokens, index_nodes, render_markdown,
+)
 from utils.cv_handling.cv_extract import walk
 from utils.cv_handling.cv_ingest import SECTION_TO_KB_TYPE
 from utils.do_not_claim import check_text as dnc_check, describe_claims, phrase_pattern
@@ -44,6 +46,7 @@ def _graded(tree: CVTree) -> list[CVNode]:
 def _render_for_planner(tree: CVTree, links: list[LineLink], report: FitReport,
                         requirements: Optional[Requirements]) -> str:
     link_of = {l.node_id: l for l in links}
+    safe = contact_free_text(tree)       # contact lines the parser filed under a graded section (#149)
     out: list[str] = []
     if requirements is not None:
         out += [f"ROLE: {requirements.role_title or '(not stated)'}",
@@ -59,7 +62,8 @@ def _render_for_planner(tree: CVTree, links: list[LineLink], report: FitReport,
         link = link_of.get(node.node_id)
         status = link.status.value if link else "-"
         ids = link.source_ids[:LINKS_SHOWN] if link else []
-        out.append(f"{'  ' * depth}[{node.node_id}] {node.kind.value} link={status} {ids} :: {node.text}")
+        text = (safe[node.node_id] or "(contact details, left out)") if node.node_id in safe else node.text
+        out.append(f"{'  ' * depth}[{node.node_id}] {node.kind.value} link={status} {ids} :: {text}")
         for child in node.children:
             walk(child, depth + 1)
 
@@ -231,7 +235,8 @@ def _revision_notes(state: GraphState) -> str:
     lose it silently - the one failure mode this whole fix is about. The block says
     to act only on what concerns the section, and costs its tokens in every packet.
     """
-    if state.revision_count < 1:
+    if state.revision_count < 1 or state.document is None:
+        # A reject at gates 1-3 raises the count too, before any draft exists.
         return ""
 
     notes: list[str] = []
@@ -275,6 +280,9 @@ def _build_packets(state: GraphState, plan: VerdictSet, blocks: dict[str, Profil
     on_cv = {rid for l in state.line_links for rid in l.source_ids[:LINKS_SHOWN]}
     rank = {rid: i for i, rid in enumerate(report.ranked_evidence_ids)}
     notes = _revision_notes(state)
+    # A line holding contact details is not offered for rewriting: the CV keeps it as it is.
+    # Masking it instead would let a placeholder be copied into the CV (#149).
+    safe = contact_free_text(tree)
     packets: list[_Packet] = []
 
     for section in _graded(tree):
@@ -282,6 +290,10 @@ def _build_packets(state: GraphState, plan: VerdictSet, blocks: dict[str, Profil
                    if n.kind in (NodeKind.BULLET, NodeKind.ITEM)
                    and verdict_of.get(n.node_id) is not None
                    and verdict_of[n.node_id].verdict != EditVerdict.KEEP]
+        held = [n.node_id for n in targets if n.node_id in safe]
+        if held:
+            log(f"document: {section.node_id}: {len(held)} line(s) hold contact details, kept as they are: {held}")
+            targets = [n for n in targets if n.node_id not in safe]
         if not targets:
             continue
         lines, cited, original = [], [], {}
@@ -292,7 +304,9 @@ def _build_packets(state: GraphState, plan: VerdictSet, blocks: dict[str, Profil
             serves = [f"{m.requirement} [{m.kind}, support={m.support.value}]"
                       for m in report.matches if set(m.evidence_ids) & set(ids)]
             parent = nodes.get(n.parent_id)
-            under = parent.text if parent is not None and parent.kind == NodeKind.ENTRY else section.title
+            under = section.title
+            if parent is not None and parent.kind == NodeKind.ENTRY:
+                under = (drop_tokens(safe[parent.node_id]) or section.title) if parent.node_id in safe else parent.text
             lines.append(f"[{n.node_id}] verdict={v.verdict.value}\n  under: {under}\n  current: {n.text}\n"
                          f"  why: {v.reason or '-'}\n  serves: {'; '.join(serves) or '-'}\n"
                          f"  evidence: {', '.join(ids) or '-'}")
@@ -426,6 +440,8 @@ def _guard_edits(raw: DocumentPatchSet, packet: _Packet) -> tuple[list[Edit], li
             why = "second edit for the same line"
         elif not text:
             why = "no new text"
+        elif CONTACT_TOKEN.search(text):
+            why = "holds a contact placeholder"
         elif text == packet.original[e.target_id]:
             why = "same text as before"
         elif not cited:

@@ -1,5 +1,6 @@
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 from state.state import GraphState, LineLink, MatchStatus, Stage
 
@@ -8,7 +9,8 @@ _parts_lock = threading.Lock()
 
 
 def _get_parts() -> tuple:
-    # Loads the matcher's models once per process; the tables and retrievers are rebuilt on every call (#44).
+    # Loads the matcher's models once per process; the tables and retrievers are rebuilt on every call (#44)
+    # and never kept here: the profile table holds every account's texts, deleted ones included.
     # out: (embedder, reranker, profile table, bullet table, profile retriever, bullet retriever),
     #      fresh for this run; pass it as Matcher(*_get_parts(), k=...). Raises if the profile index is unusable.
     global _parts
@@ -22,12 +24,26 @@ def _get_parts() -> tuple:
                     "cv_link: the profile index is missing or was built with another model. "
                     "Build it with scripts/build_vectordb.py."
                 )
-            _parts = parts
+            _parts = _without_tables(parts)
         from utils.cv_handling.cv_match import refresh_matcher_parts
 
         # Never hand out the cached tuple itself: a run writes its query vectors into the retrievers
         # it is given, and a record added since the first run must be in the table it matches against.
         return refresh_matcher_parts(_parts)
+
+
+def _without_tables(parts: tuple) -> tuple:
+    # What may outlive a run: the models and the two stores, in refresh_matcher_parts' order.
+    # in : load_matcher_parts' tuple
+    # out: the same positions; a table becomes None, a retriever only its .store
+    from utils.cv_handling.cv_match import EmbeddedRetriever, VectorTable
+
+    def keep(part):
+        if isinstance(part, VectorTable):
+            return None
+        return SimpleNamespace(store=part.store) if isinstance(part, EmbeddedRetriever) else part
+
+    return tuple(keep(p) for p in parts)
 
 
 def node(state: GraphState) -> dict:
@@ -60,18 +76,23 @@ def node(state: GraphState) -> dict:
             f"cv_link: '{pdf.name}' parsed to a header only - no Experience, Projects, "
             f"Skills or Education section was found. There is nothing for Document to patch."
         )
-    matcher = Matcher(*_get_parts(), k=K_CANDIDATES)
+    parts = _get_parts()
+    matcher = Matcher(*parts, k=K_CANDIDATES)
     matcher.run(tree)
     links = list(matcher.links.values())
     # Account scope (#73 item 7). The matcher reads the shared `profile` collection,
     # so a line could link to another account's entry, and Document then fetches
     # that record's text into its writer prompt. Unscoped runs are unchanged.
+    # A link holds ids only, so the record's metadata comes from the profile table
+    # the matcher just used (parts[2]): it tells a deleted entry's leftover vector
+    # from a seed record (#145.1).
     from agents.base import run_profile_id
-    from learning.profile_store import foreign_entry_ids
+    from learning.profile_store import entry_scope
 
     profile_id = run_profile_id(state)
     if profile_id:
-        links = _without_foreign(links, foreign_entry_ids(profile_id))
+        visible, foreign = entry_scope(profile_id)
+        links = _without_foreign(links, foreign | _leftover_ids(links, parts[2], visible, foreign))
     return {
         "cv_tree": tree,
         "line_links": links,
@@ -79,8 +100,23 @@ def node(state: GraphState) -> dict:
     }
 
 
+def _leftover_ids(links: list[LineLink], table, visible: set[str], foreign: set[str]) -> set[str]:
+    # Entry ids of linked records this account may not use but no file row names.
+    # in : links from the matcher, table = the profile VectorTable they were matched against,
+    #      visible / foreign = learning.profile_store.entry_scope's two sets
+    # out: entry ids ("<type>:" cut off), in the form _without_foreign compares
+    from learning.profile_store import may_use
+
+    found = set()
+    for id_ in {i for link in links for i in link.source_ids}:
+        row = table.row.get(id_)
+        if row is not None and not may_use(id_, table.metas[row], visible, foreign):
+            found.add(id_.split(":", 1)[-1])
+    return found
+
+
 def _without_foreign(links: list[LineLink], foreign: set[str]) -> list[LineLink]:
-    # Drops other accounts' record ids from every link.
+    # Drops other accounts' record ids, and deleted entries' leftovers, from every link.
     # in : links from the matcher, foreign = manual-entry ids this account must not see
     # out: the same links; a link whose picked record was foreign is no longer `matched`
     from learning.profile_store import is_foreign
@@ -102,5 +138,5 @@ def _without_foreign(links: list[LineLink], foreign: set[str]) -> list[LineLink]
         else:
             out.append(link.model_copy(update={"source_ids": kept}))
     if touched:
-        log(f"cv_link: removed other accounts' records from {touched} line link(s)")
+        log(f"cv_link: removed other accounts' or deleted records from {touched} line link(s)")
     return out

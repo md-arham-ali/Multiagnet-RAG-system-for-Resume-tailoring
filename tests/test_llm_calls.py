@@ -34,6 +34,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
@@ -169,7 +170,7 @@ def world(monkeypatch, tmp_path):
     class Retriever:
         # The Matching fixture cites skill_000 / skill_001: retrieve exactly those,
         # so Matching grades real ids and Document gets something to plan against.
-        def hybrid(self, collection, query, k=5, fetch=20, where=None):
+        def hybrid(self, collection, query, k=5, fetch=20, where=None, allowed=None):
             if "skill" not in where["type"]["$in"]:
                 return []
             return [Hit(id=i, document=f"{i}: Python and SQL reporting", metadata={"type": "skill"},
@@ -360,8 +361,8 @@ def test_the_critic_budget_follows_max_revisions(ledger, world, monkeypatch, cap
     assert Counter(_agents(ledger))["critic"] == cap + 1
 
 
-@pytest.mark.xfail(strict=True, reason="bugs_audit_fixed.md #76 item 1: a redo round resends the writer and "
-                                       "the Critic the same prompts, because Document never reads the critique")
+@pytest.mark.xfail(strict=True, reason="offline the critique and the edits never change, so later rounds repeat "
+                                       "their prompts (bugs_audit_fixed.md #76 item 1: Document does read the critique)")
 def test_a_redo_round_never_resends_an_identical_prompt(ledger, world, monkeypatch):
     monkeypatch.setenv("FAKE_CRITIC_VERDICT", "revise")
     _run(ledger, max_revisions=2)
@@ -389,6 +390,69 @@ def test_a_restart_at_a_gate_repeats_no_call(ledger, world, tmp_path):
     assert _agents(ledger) == HAPPY                              # nothing before the restart was paid twice
 
 
+@pytest.fixture
+def run_graph(monkeypatch, tmp_path):
+    """scripts/run_graph.py on a temporary checkpoint file. Call it with command-line
+    arguments; `.closed` lists the runs it closed (nothing is exported or learned)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("run_graph_script", ROOT / "scripts" / "run_graph.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    closed = []
+
+    def close_run(values, *, owner, run_id, live):
+        closed.append((run_id, live))
+        return {"review": None, "export": None, "learning": "skipped"}
+
+    monkeypatch.setattr(config, "CHECKPOINT_DB", tmp_path / "checkpoints.sqlite")
+    monkeypatch.setattr(module, "close_run", close_run)
+
+    def main(*argv):
+        monkeypatch.setattr("sys.argv", ["run_graph.py", *argv])
+        return module.main()
+
+    return SimpleNamespace(main=main, closed=closed)
+
+
+def _saved_checkpoints(thread):
+    cp = make_checkpointer()                                     # config.CHECKPOINT_DB, the fixture's file
+    try:
+        return [c.config["configurable"]["checkpoint_id"]
+                for c in cp.list({"configurable": {"thread_id": thread}})]
+    finally:
+        cp.conn.close()
+
+
+def test_the_script_refuses_a_used_run_name_without_resume(ledger, world, run_graph):
+    """Catches a second run inheriting the first one's approvals: no gate would open for the new CV."""
+    assert run_graph.main("--thread", "my-run", "--auto-approve") == 0
+    paid, saved = len(ledger), _saved_checkpoints("my-run")
+    assert paid and saved and run_graph.closed == [("my-run", False)]
+
+    with pytest.raises(SystemExit) as info:
+        run_graph.main("--thread", "my-run", "--auto-approve")
+    assert "my-run" in str(info.value.code) and "--resume" in str(info.value.code)
+    assert len(ledger) == paid and _saved_checkpoints("my-run") == saved
+    assert len(run_graph.closed) == 1
+
+    assert run_graph.main("--thread", "other-run", "--auto-approve") == 0      # another name is free
+
+
+def test_the_script_continues_a_paused_run_only_with_resume(ledger, world, run_graph):
+    cp = make_checkpointer()
+    try:
+        graph = sup_mod.build_graph(checkpointer=cp)
+        list(graph.stream(_start(run_id="my-run"), _cfg("my-run"), stream_mode="updates"))   # waits at gate 1
+    finally:
+        cp.conn.close()
+    with pytest.raises(SystemExit):
+        run_graph.main("--thread", "my-run", "--auto-approve")
+    assert _agents(ledger) == ["jd_analysis"] and run_graph.closed == []
+
+    assert run_graph.main("--thread", "my-run", "--resume", "--auto-approve") == 0
+    assert _agents(ledger) == [a for a in HAPPY if a != "profile_enrich"]      # no gap answered, nothing paid twice
+
+
 # =============================================================================
 # Bogus calls: every call is the right call, with real inputs
 # =============================================================================
@@ -408,6 +472,47 @@ def test_every_prompt_starts_with_its_own_system_prompt_once(ledger, world):
         assert c.prompt.count(system) == 1, c.agent
         user = c.prompt[len(system):]
         assert user.strip(), f"{c.agent} was called with an empty user message"
+
+
+# --- an edited prompt is used from the next call on (DEC-512) ---------------------------
+@pytest.fixture
+def prompt_file(monkeypatch, tmp_path):
+    """The system.yaml of one agent without a contract, in a temporary prompts folder."""
+    monkeypatch.setattr(config, "PROMPTS_DIR", tmp_path)
+    path = tmp_path / "query_refine" / "system.yaml"
+    path.parent.mkdir()
+    path.write_text("version: 1\nsystem_prompt: OLD\n", encoding="utf-8")
+    return path
+
+
+def _ask_query_refine():
+    return base.structured_call("query_refine", "USER", Critique, fake_json='{"verdict": "pass"}')
+
+
+def test_the_next_call_sends_the_edited_prompt(ledger, prompt_file):
+    import os
+    _ask_query_refine()
+    before = prompt_file.stat()
+    prompt_file.write_text("version: 2\nsystem_prompt: NEW\n", encoding="utf-8")
+    os.utime(prompt_file, ns=(before.st_atime_ns, before.st_mtime_ns))   # same size, same time: only the text differs
+    _ask_query_refine()
+    assert [c.prompt for c in ledger] == ["OLD\n\nUSER", "NEW\n\nUSER"]
+    assert base.spec_for("query_refine").prompt_version == 2
+
+
+def test_a_broken_edit_stops_the_next_call_and_the_old_text_is_not_used(ledger, prompt_file):
+    _ask_query_refine()
+    prompt_file.write_text("version: 2\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="system_prompt"):
+        _ask_query_refine()
+    assert len(ledger) == 1
+
+
+def test_an_unchanged_prompt_is_parsed_once(prompt_file):
+    first = load_prompt("query_refine")
+    assert load_prompt("query_refine") is first
+    prompt_file.write_text("version: 1\nsystem_prompt: OTHER\n", encoding="utf-8")
+    assert load_prompt("query_refine") is not first
 
 
 def test_no_prompt_carries_a_missing_input_as_none(ledger, world):
@@ -495,7 +600,7 @@ def test_the_matching_prompt_grows_linearly_with_the_evidence():
 
 def test_the_profile_prompt_is_bounded_by_the_quotas_per_requirement(monkeypatch):
     class Many:
-        def hybrid(self, collection, query, k=5, fetch=20, where=None):
+        def hybrid(self, collection, query, k=5, fetch=20, where=None, allowed=None):
             return [Hit(id=f"{query}-{t}-{i}", document="x" * 400, metadata={"type": t}, score=1, distance=0)
                     for t in where["type"]["$in"] for i in range(50)][:k]
 
@@ -560,8 +665,6 @@ class _ScriptedClient:
         return self.answer
 
 
-@pytest.mark.xfail(strict=True, reason="bugs_audit_fixed.md #76 item 5: a live call's token use is never "
-                                       "recorded (Stage 0 §21 plans include_raw=True)")
 def test_a_live_call_reports_the_tokens_it_used(monkeypatch):
     import utils.trace as trace_mod
     lines = []
@@ -576,14 +679,17 @@ def test_a_live_call_reports_the_tokens_it_used(monkeypatch):
     token = config._fake_llm.set(None)
     monkeypatch.setitem(config.MODEL_CONFIG, "critic", config.GROQ_LLAMA)
     monkeypatch.setattr(config, "GROQ_API_KEY", "stub")
-    monkeypatch.setattr(base, "make_chat_model", lambda agent, **k: _ScriptedClient(Critique(verdict=Verdict.PASS)))
-    monkeypatch.setattr(base, "_chat_for", lambda entry: None)
+    monkeypatch.setattr(config, "LANGFUSE_ENABLED", False)        # a developer's keys must not send this anywhere
+    raw = AIMessage(content="", usage_metadata={"input_tokens": 120, "output_tokens": 7, "total_tokens": 127})
+    answer = {"raw": raw, "parsed": Critique(verdict=Verdict.PASS), "parsing_error": None}   # include_raw=True
+    monkeypatch.setattr(base, "make_chat_model", lambda agent, **k: _ScriptedClient(answer))
+    monkeypatch.setattr(base, "_chat_for", lambda entry, **k: None)
     monkeypatch.setitem(config.RETRY, "fallback_offline", False)
     try:
         base.structured_call("critic", "USER", Critique, system_prompt="SYS")
     finally:
         config._fake_llm.reset(token)
-    assert any(re.search(r"tokens?\s*[:=]?\s*\d+", line) for line in lines), lines
+    assert any("tokens in 120 out 7" in line for line in lines), lines
 
 
 # =============================================================================
@@ -714,7 +820,7 @@ def test_injected_text_in_any_input_stays_user_data_and_changes_no_decision(ledg
     tree.root.children[0].children[0].children[0].text = f"Predicted churn. {INJECT}"   # projects.0.b0
 
     class Retriever:
-        def hybrid(self, collection, query, k=5, fetch=20, where=None):
+        def hybrid(self, collection, query, k=5, fetch=20, where=None, allowed=None):
             if "skill" not in where["type"]["$in"]:
                 return []
             return [Hit(id=i, document=f"{i}: Python and SQL reporting. {INJECT}", metadata={"type": "skill"},

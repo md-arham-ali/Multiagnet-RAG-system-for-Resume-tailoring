@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import re
 
-from agents.base import structured_call
+from agents.base import reject_note, structured_call
 from utils.prompt_loader import all_prompt_versions
 from utils.trace import log
 from state.state import (
@@ -329,6 +329,13 @@ def _rank_evidence(matches: list[MatchResult], evidence: list[ProfileBlock]) -> 
     return ranked[:EVIDENCE_BUDGET]
 
 
+_REDO_GUIDANCE = (
+    "The reason is not evidence. Check the grades it concerns against the CANDIDATE EVIDENCE "
+    "again and change one only where the evidence supports the change. Grade the same "
+    "requirements, add none, and cite only ids from the evidence list."
+)
+
+
 def node(state: GraphState) -> dict:
     """
     LangGraph node. One LLM pass grading every requirement against the retrieved
@@ -344,7 +351,7 @@ def node(state: GraphState) -> dict:
 
     graded = structured_call(
         "matching",
-        _build_prompt(requirements, evidence),
+        _build_prompt(requirements, evidence) + reject_note(state, "gate3_fit", _REDO_GUIDANCE),
         MatchAssessment,
         fake_json=_fake_json(requirements, evidence),
     )

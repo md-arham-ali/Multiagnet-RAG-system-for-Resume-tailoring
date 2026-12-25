@@ -28,6 +28,7 @@ import http.server
 import inspect
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -135,7 +136,7 @@ def test_default_falls_back_to_the_env_flag(monkeypatch):
 # lane with _chat_for(); both are swapped for ScriptedModel here. The offline
 # fallback still goes through the real make_chat_model(fake_responses=...).
 
-AGENT = "query_refine"         # Groq lane (groq -> cerebras -> openrouter) and NO contract in agents/contracts.py:
+AGENT = "query_refine"         # Groq lane (pinned by _pin_groq_lane) and NO contract in agents/contracts.py:
                                # a contracted agent such as jd_analysis refuses these tests' ad-hoc schemas (#112)
 NONE_ATTEMPTS = 2              # pinned, so the counts below do not drift with config
 RATE_LIMIT_ATTEMPTS = 3
@@ -185,6 +186,15 @@ def offline():
     config._fake_llm.reset(token)
 
 
+def _pin_groq_lane(monkeypatch):
+    """Groq -> Cerebras -> OpenRouter, whatever order config ships: these tests are about how
+    the door walks a lane, not which providers production uses (config.GROQ_LANE)."""
+    pinned = [f"groq/{config.GROQ_LLAMA}", f"cerebras/{config.CEREBRAS_LLAMA}",
+              f"openrouter/{config.OPENROUTER_FREE}"]
+    monkeypatch.setattr(config, "GROQ_LANE", pinned)
+    monkeypatch.setitem(config.FALLBACK_CHAINS, config.GROQ_LLAMA, pinned)
+
+
 @pytest.fixture
 def lane(monkeypatch):
     """Live mode on the Groq lane, every provider scripted, no waits.
@@ -194,6 +204,7 @@ def lane(monkeypatch):
     monkeypatch.setattr(config, "USE_FAKE_LLM", False)
     token = config._fake_llm.set(None)              # no per-run override in this context
     monkeypatch.setitem(config.MODEL_CONFIG, AGENT, config.GROQ_LLAMA)
+    _pin_groq_lane(monkeypatch)
     # _live_answer checks the primary's key itself (_has_key(lane[0])); without
     # this the primary was skipped on any machine whose .env has no Groq key.
     monkeypatch.setattr(config, "GROQ_API_KEY", "test-groq-key")
@@ -707,8 +718,6 @@ def test_the_live_door_refuses_an_unknown_agent_before_building_anything(lane, m
         base.structured_call("no_such_agent", "USER", Out, system_prompt="SYS")
 
 
-@pytest.mark.xfail(strict=True, reason="bug #71 item 3: offline, structured_call answers for an agent "
-                                       "MODEL_CONFIG doesn't know, so offline runs can't catch it")
 def test_the_offline_door_refuses_an_agent_the_live_door_would_refuse(offline):
     with pytest.raises(KeyError, match="Unknown agent"):
         base.structured_call("no_such_agent", "USER", Out, system_prompt="SYS", fake_json='{"answer": "x"}')
@@ -1119,6 +1128,7 @@ def stub(monkeypatch):
     monkeypatch.setattr(config, "USE_FAKE_LLM", False)
     token = config._fake_llm.set(None)
     monkeypatch.setitem(config.MODEL_CONFIG, AGENT, config.GROQ_LLAMA)
+    _pin_groq_lane(monkeypatch)
     monkeypatch.setitem(config.RETRY, "rate_limit_wait_seconds", 0.0)
     monkeypatch.setitem(config.RETRY, "none_attempts", NONE_ATTEMPTS)
     monkeypatch.setitem(config.RETRY, "rate_limit_attempts", RATE_LIMIT_ATTEMPTS)
@@ -1241,6 +1251,514 @@ def test_every_client_the_door_builds_leaves_retrying_to_the_door(live, monkeypa
     assert base.make_chat_model(AGENT).max_retries == no_retry
 
 
+# --- a stop during a retry wait (DEC-506) ------------------------------------------------
+class _Clock:
+    """Stands in for the `time` module inside agents.base: sleeping moves the clock, nobody waits."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    fake = _Clock()
+    monkeypatch.setattr(base, "time", fake)
+    return fake
+
+
+@pytest.fixture
+def stop_when():
+    """set_cancel_check, undone after the test."""
+    token = base._cancel_check.set(None)
+    yield base.set_cancel_check
+    base._cancel_check.reset(token)
+
+
+class _StopsOn(ScriptedModel):
+    """A provider during whose nth call somebody stops the run."""
+
+    def __init__(self, nth, *script):
+        super().__init__(*script)
+        self.nth, self.stopped = nth, False
+
+    def invoke(self, text):
+        if self.calls + 1 == self.nth:
+            self.stopped = True
+        return super().invoke(text)
+
+
+def test_with_nobody_able_to_stop_the_run_a_wait_is_one_plain_sleep(lane, clock, stop_when):
+    base._pause(0)
+    assert clock.sleeps == []
+    lane["groq"] = ScriptedModel(base.RateLimitedError("429", retry_after=7.0), Out(answer="groq"))
+    assert _ask().answer == "groq"
+    assert clock.sleeps == [7.0]
+
+
+def test_a_run_stopped_before_the_wait_buys_nothing_more(lane, clock, stop_when):
+    stop_when(lambda: True)
+    lane["groq"] = ScriptedModel(base.RateLimitedError("429", retry_after=7.0), Out(answer="groq"))
+    with pytest.raises(base.RunCancelled):
+        _ask()
+    assert clock.sleeps == [] and lane["groq"].calls == 1
+    assert lane["cerebras"].calls == 0 and lane["openrouter"].calls == 0
+
+
+# How a provider can fail without the door ever reaching a wait after its last call.
+_LAST_CALLS = pytest.mark.parametrize("nth, outcome", [
+    (RATE_LIMIT_ATTEMPTS, base.RateLimitedError("429")),
+    (1, base.QuotaExhaustedError("429 tokens per day")),
+    (NONE_ATTEMPTS, None),
+], ids=["last-429", "day-quota", "last-empty-answer"])
+
+
+@_LAST_CALLS
+def test_a_stop_during_a_providers_last_call_never_pays_the_next_provider(lane, clock, stop_when, nth, outcome):
+    lane["groq"] = _StopsOn(nth, outcome)
+    stop_when(lambda: lane["groq"].stopped)
+    with pytest.raises(base.RunCancelled):
+        _ask()
+    assert lane["groq"].calls == nth
+    assert lane["cerebras"].calls == 0 and lane["openrouter"].calls == 0
+
+
+@_LAST_CALLS
+@pytest.mark.parametrize("check", [None, lambda: False], ids=["no-check", "not-stopped"])
+def test_a_run_nobody_stopped_still_falls_over(lane, clock, stop_when, nth, outcome, check):
+    stop_when(check)
+    lane["groq"] = ScriptedModel(outcome)
+    assert _ask().answer == "cerebras"
+    assert lane["groq"].calls == nth and lane["cerebras"].calls == 1
+
+
+def test_a_stop_in_the_middle_of_a_wait_is_seen_within_one_poll(clock, stop_when):
+    stopped_at = clock.now + 1.25
+    stop_when(lambda: clock.now >= stopped_at)
+    with pytest.raises(base.RunCancelled):
+        base._pause(60.0)
+    assert stopped_at <= clock.now <= stopped_at + base.STOP_POLL_SECONDS
+
+
+def test_a_run_that_is_not_stopped_waits_the_full_time_then_retries(lane, clock, stop_when):
+    stop_when(lambda: False)
+    lane["groq"] = ScriptedModel(base.RateLimitedError("429", retry_after=7.25), Out(answer="groq"))
+    assert _ask().answer == "groq"
+    assert sum(clock.sleeps) == 7.25 and max(clock.sleeps) <= base.STOP_POLL_SECONDS
+    assert lane["groq"].calls == 2
+
+
+def test_a_stopped_run_is_not_a_reason_to_try_another_provider():
+    assert not issubclass(base.RunCancelled, base._FALL_OVER)
+
+
+def test_two_runs_do_not_see_each_others_stop():
+    out: dict[str, str] = {}
+    both_bound = threading.Barrier(2, timeout=10)
+
+    def run(name, stopped):
+        try:
+            base.set_cancel_check(lambda: stopped)
+            both_bound.wait()
+            base._pause(0)
+            out[name] = "went on"
+        except base.RunCancelled:
+            out[name] = "stopped"
+        except Exception as exc:
+            out[name] = repr(exc)
+
+    threads = [threading.Thread(target=run, args=args, daemon=True) for args in (("a", True), ("b", False))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert out == {"a": "stopped", "b": "went on"}
+    assert base._cancel_check.get() is None                      # and nothing leaked to this thread
+
+
+def test_a_stop_reaches_nodes_that_run_in_parallel(stop_when):
+    # Parallel nodes run on pool threads; a thread-local check would be invisible there.
+    seen = []
+
+    def node(name, update):
+        def run(state):
+            try:
+                base._pause(0)
+            except base.RunCancelled:
+                seen.append(name)
+            return update
+        return run
+
+    g = StateGraph(S)
+    g.add_node("a", node("a", {"seen": True}))
+    g.add_node("b", node("b", {"thread": "b"}))
+    for name in ("a", "b"):
+        g.add_edge(START, name)
+        g.add_edge(name, END)
+    stop_when(lambda: True)
+    g.compile().invoke({"thread": ""})
+    assert sorted(seen) == ["a", "b"]
+
+
+# --- the daily Gemini budget (DEC-516) ---------------------------------------------------
+from datetime import datetime, timezone
+
+from agents import gemini_budget
+
+
+class _Now:
+    """Stands in for `datetime` inside gemini_budget, stopped at one moment."""
+
+    def __init__(self, *utc):
+        self.set(*utc)
+
+    def set(self, *utc):
+        self.at = datetime(*utc, tzinfo=timezone.utc)
+
+    def now(self, tz):
+        return self.at.astimezone(tz)
+
+
+@pytest.fixture
+def budget(monkeypatch, tmp_path):
+    """The real counting rule on a temporary file, at noon Pacific on 2026-12-25."""
+    now = _Now(2026, 12, 25, 20, 0)
+    monkeypatch.setattr(config, "CHECKPOINT_DB", tmp_path / "checkpoints.sqlite")
+    monkeypatch.setattr(gemini_budget, "datetime", now)
+    monkeypatch.setattr(config, "GEMINI_ALERT_THRESHOLD", 1000)
+    path = tmp_path / "llm_usage.sqlite"
+
+    def counted() -> dict:
+        if not path.exists():
+            return {}
+        conn = sqlite3.connect(path)
+        try:
+            return dict(conn.execute("SELECT day, n FROM gemini_calls").fetchall())
+        finally:
+            conn.close()
+
+    def limit(n):
+        monkeypatch.setattr(config, "GEMINI_DAILY_LIMIT", n)
+
+    limit(100)
+    return SimpleNamespace(now=now, path=path, counted=counted, limit=limit)
+
+
+def test_the_budget_allows_exactly_the_limit_and_counts_no_refusal(budget):
+    budget.limit(2)
+    assert [gemini_budget.spend_call() for _ in range(3)] == [True, True, False]
+    assert budget.counted() == {"2026-12-25": 2}
+
+
+def test_a_limit_of_zero_allows_nothing_and_makes_no_file(budget):
+    budget.limit(0)
+    assert gemini_budget.spend_call() is False
+    assert not budget.path.exists()
+
+
+def test_only_one_of_many_threads_takes_the_last_call(budget):
+    budget.limit(3)
+    assert gemini_budget.spend_call() and gemini_budget.spend_call()
+    together_now = threading.Barrier(8, timeout=10)
+
+    def spend(_):
+        together_now.wait()
+        return gemini_budget.spend_call()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(spend, range(8), timeout=60))
+    assert results.count(True) == 1
+    assert budget.counted() == {"2026-12-25": 3}
+
+
+@pytest.mark.parametrize("before, after, days", [
+    ((2026, 12, 26, 7, 59), (2026, 12, 26, 8, 1), ["2026-12-25", "2026-12-26"]),      # winter, UTC-8
+    ((2026, 7, 1, 6, 59), (2026, 7, 1, 7, 1), ["2026-06-30", "2026-07-01"]),          # summer, UTC-7
+], ids=["winter", "summer"])
+def test_the_count_starts_again_at_midnight_pacific(budget, before, after, days):
+    budget.limit(1)
+    budget.now.set(*before)                                       # 23:59 Pacific
+    assert [gemini_budget.spend_call(), gemini_budget.spend_call()] == [True, False]
+    budget.now.set(*after)                                        # 00:01 Pacific
+    assert gemini_budget.spend_call() is True
+    assert budget.counted() == {days[0]: 1, days[1]: 1}
+
+
+def test_an_image_without_time_zone_data_still_counts_by_pacific_time(budget, monkeypatch):
+    """Catches a missing time zone database ending the run: its error is not one spend_call handles (DEC-516)."""
+    def missing(name):
+        raise gemini_budget.ZoneInfoNotFoundError(name)
+
+    monkeypatch.setattr(gemini_budget, "ZoneInfo", missing)
+    budget.now.set(2026, 1, 2, 7, 59)                             # 23:59 Pacific, still 1 January
+    assert gemini_budget.spend_call() is True
+    assert budget.counted() == {"2026-01-01": 1}
+
+
+def test_the_alert_is_logged_once_and_not_on_every_later_call(budget, monkeypatch, caplog):
+    budget.limit(5)
+    monkeypatch.setattr(config, "GEMINI_ALERT_THRESHOLD", 3)
+    with caplog.at_level("WARNING", logger=gemini_budget.logger.name):
+        for _ in range(2):
+            gemini_budget.spend_call()
+        assert caplog.records == []
+        for _ in range(5):
+            gemini_budget.spend_call()
+    (record,) = caplog.records
+    assert "3 of 5" in record.getMessage()
+
+
+@pytest.mark.parametrize("damage", ["a folder in its place", "not a database", "no folder to hold it"])
+def test_a_count_that_cannot_be_kept_warns_and_lets_the_call_go(budget, monkeypatch, tmp_path, caplog, damage):
+    if damage == "a folder in its place":
+        budget.path.mkdir()
+    elif damage == "not a database":
+        budget.path.write_bytes(b"this is not SQLite. " * 100)
+    else:
+        (tmp_path / "a_file").write_text("x")
+        monkeypatch.setattr(config, "CHECKPOINT_DB", tmp_path / "a_file" / "checkpoints.sqlite")
+    with caplog.at_level("WARNING", logger=gemini_budget.logger.name):
+        assert gemini_budget.spend_call() is True
+    assert len(caplog.records) == 1 and "could not count" in caplog.records[0].getMessage()
+
+
+@pytest.fixture
+def gemini_first(lane, budget, clock, monkeypatch):
+    """The agent's lane is Gemini, then Groq, with no offline last resort."""
+    monkeypatch.setitem(config.MODEL_CONFIG, AGENT, config.GEMINI_FLASH)
+    monkeypatch.setitem(config.FALLBACK_CHAINS, config.GEMINI_FLASH,
+                        [f"gemini/{config.GEMINI_FLASH}", f"groq/{config.GROQ_LLAMA}"])
+    monkeypatch.setattr(config, "GOOGLE_API_KEY", "stub-google-key")
+    monkeypatch.setitem(config.RETRY, "fallback_offline", False)
+    monkeypatch.setitem(config.RETRY, "rate_limit_wait_seconds", 5.0)
+    lane["gemini"] = ScriptedModel(Out(answer="gemini"))
+    monkeypatch.setattr(base, "make_chat_model", lambda agent, **kwargs: lane["gemini"])
+    return lane
+
+
+def test_past_the_budget_the_next_provider_answers_without_a_wait(gemini_first, budget, clock):
+    budget.limit(1)
+    assert [_ask().answer, _ask().answer] == ["gemini", "groq"]
+    assert gemini_first["gemini"].calls == 1                      # the second call never left
+    assert clock.sleeps == []
+    assert budget.counted() == {"2026-12-25": 1}
+
+
+def test_every_try_on_gemini_is_counted_not_every_question(gemini_first, budget):
+    gemini_first["gemini"] = ScriptedModel(None, Out(answer="gemini"))
+    assert _ask().answer == "gemini"
+    assert budget.counted() == {"2026-12-25": 2}
+
+
+def test_a_budget_that_ends_between_two_tries_stops_the_second(gemini_first, budget):
+    budget.limit(1)
+    gemini_first["gemini"] = ScriptedModel(None, Out(answer="gemini"))
+    assert _ask().answer == "groq"
+    assert gemini_first["gemini"].calls == 1
+
+
+def test_with_gemini_alone_a_used_up_budget_is_an_error_that_names_the_setting(gemini_first, budget):
+    budget.limit(0)
+    gemini_first["groq"] = None                                   # no Groq key
+    with pytest.raises(base.QuotaExhaustedError, match="GEMINI_DAILY_LIMIT"):
+        _ask()
+    assert gemini_first["gemini"].calls == 0
+
+
+@pytest.mark.parametrize("limit, answer, counted", [(5, "gemini", {"2026-12-25": 1}), (0, "openrouter", {})])
+def test_gemini_as_the_fallback_spends_the_same_budget(lane, budget, monkeypatch, limit, answer, counted):
+    budget.limit(limit)
+    monkeypatch.setitem(config.FALLBACK_CHAINS, config.GROQ_LLAMA, [
+        f"groq/{config.GROQ_LLAMA}", f"gemini/{config.GEMINI_FLASH}", f"openrouter/{config.OPENROUTER_FREE}"])
+    lane["groq"] = ScriptedModel(base.RateLimitedError("429"))
+    lane["gemini"] = ScriptedModel(Out(answer="gemini"))
+    assert _ask().answer == answer
+    assert budget.counted() == counted
+
+
+def test_gemini_through_openrouter_is_another_accounts_quota(lane, budget, monkeypatch):
+    budget.limit(0)                                               # would refuse a direct Gemini call
+    monkeypatch.setitem(config.FALLBACK_CHAINS, config.GROQ_LLAMA,
+                        [f"groq/{config.GROQ_LLAMA}", "openrouter/google/gemini-test:free"])
+    lane["groq"] = ScriptedModel(base.RateLimitedError("429"))
+    assert _ask().answer == "openrouter"
+    assert budget.counted() == {}
+
+
+# --- one log line per live model call of a run (DEC-517) ---------------------------------
+@pytest.fixture
+def llm_lines(monkeypatch, tmp_path):
+    """The `llm` log in a temporary folder: a function that reads its lines back."""
+    from backend import logplane
+    monkeypatch.setattr(logplane, "LOG_DIR", tmp_path / "logplane")
+    path = tmp_path / "logplane" / "llm.jsonl"
+    return lambda: [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def _answer_using(tokens_in, tokens_out, answer="ANSWER-TEXT"):
+    from langchain_core.messages import AIMessage
+    usage = {"input_tokens": tokens_in, "output_tokens": tokens_out, "total_tokens": tokens_in + tokens_out}
+    return {"raw": AIMessage(content="", usage_metadata=usage), "parsed": Out(answer=answer), "parsing_error": None}
+
+
+def _ask_in_a_run(run_id, profile_id=None):
+    """The door, called from a node of a graph whose thread is `run_id`."""
+    g = StateGraph(S)
+    g.add_node("n", lambda state: {"thread": _ask(system_prompt="PROMPT-TEXT").answer})
+    g.add_edge(START, "n")
+    g.add_edge("n", END)
+    token = config._profile_id.set(profile_id)
+    try:
+        return g.compile().invoke({"thread": ""}, {"configurable": {"thread_id": run_id}})["thread"]
+    finally:
+        config._profile_id.reset(token)
+
+
+def test_a_live_call_in_a_run_leaves_one_line_with_what_it_used(lane, clock, llm_lines):
+    lane["groq"] = ScriptedModel(base.RateLimitedError("429", retry_after=3.0), _answer_using(120, 7))
+    assert _ask_in_a_run("run-1", "p-one") == "ANSWER-TEXT"
+    (line,) = llm_lines()
+    assert (line["kind"], line["event"], line["run_id"], line["profile_id"]) == ("llm", "llm_call", "run-1", "p-one")
+    assert line["fields"] == {
+        "agent": AGENT, "provider": "groq", "model": config.GROQ_LLAMA, "calls": 2, "tokens_in": 120,
+        "tokens_out": 7, "duration_s": 3.0, "waited_s": 3.0, "fallback": False, "error": None}
+    assert not any(text in json.dumps(line) for text in ("PROMPT-TEXT", "USER", "ANSWER-TEXT"))
+
+
+def test_a_live_call_outside_a_run_leaves_no_line(lane, llm_lines):
+    assert _ask().answer == "groq"
+    assert llm_lines() == []
+
+
+def test_a_fallback_answer_is_logged_under_the_provider_that_gave_it(lane, llm_lines):
+    lane["groq"] = ScriptedModel(base.RateLimitedError("429"))
+    lane["openrouter"] = ScriptedModel(_answer_using(10, 2))
+    lane["cerebras"] = None                                       # no key
+    _ask_in_a_run("run-1")
+    (line,) = llm_lines()
+    fields = line["fields"]
+    # OpenRouter's model names hold a slash of their own.
+    assert (fields["provider"], fields["model"]) == ("openrouter", config.OPENROUTER_FREE)
+    assert fields["fallback"] is True and fields["error"] is None
+    assert (fields["calls"], fields["tokens_in"], fields["tokens_out"]) == (RATE_LIMIT_ATTEMPTS + 1, 10, 2)
+
+
+@pytest.mark.parametrize("error, name, calls", [
+    (base.RateLimitedError("429 REPLY-TEXT"), "RateLimitedError", 3 * RATE_LIMIT_ATTEMPTS),
+    (ValueError("400 REPLY-TEXT"), "ValueError", 1),
+], ids=["every-provider-down", "not-retryable"])
+def test_a_failed_call_is_logged_by_its_error_class_only(lane, llm_lines, monkeypatch, error, name, calls):
+    monkeypatch.setitem(config.RETRY, "fallback_offline", False)
+    for provider in lane:
+        lane[provider] = ScriptedModel(error)
+    with pytest.raises(type(error)):
+        _ask_in_a_run("run-1", "p-one")
+    (line,) = llm_lines()
+    assert (line["fields"]["error"], line["fields"]["calls"]) == (name, calls)
+    assert not any(text in json.dumps(line) for text in ("REPLY-TEXT", "PROMPT-TEXT", "USER"))
+
+
+def test_a_stopped_call_logs_only_the_time_it_really_waited(lane, clock, llm_lines, stop_when):
+    """Catches a planned 60 s wait logged as a real one when the run was stopped 10 s into it (DEC-519)."""
+    stop_at = clock.now + 10
+    stop_when(lambda: clock.now >= stop_at)
+    lane["groq"] = ScriptedModel(base.RateLimitedError("429", retry_after=60))
+    with pytest.raises(base.RunCancelled):
+        _ask_in_a_run("run-1")
+    (line,) = llm_lines()
+    assert (line["fields"]["waited_s"], line["fields"]["duration_s"]) == (10.0, 10.0)
+    assert line["fields"]["error"] == "RunCancelled"
+
+
+def test_two_runs_at_once_are_logged_under_their_own_run_and_account(lane, llm_lines):
+    ready = threading.Barrier(2, timeout=10)
+    errors = []
+
+    def run(run_id, profile_id):
+        try:
+            ready.wait()
+            _ask_in_a_run(run_id, profile_id)
+        except Exception as exc:
+            errors.append(exc)
+
+    pairs = [("run-a", "p-a"), ("run-b", "p-b")]
+    threads = [threading.Thread(target=run, args=pair, daemon=True) for pair in pairs]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert errors == []
+    assert sorted((line["run_id"], line["profile_id"]) for line in llm_lines()) == pairs
+
+
+def test_a_log_that_cannot_be_written_does_not_cost_the_run_its_answer(lane, monkeypatch, tmp_path):
+    from backend import logplane
+    (tmp_path / "a_file").write_text("x")
+    monkeypatch.setattr(logplane, "LOG_DIR", tmp_path / "a_file" / "logplane")
+    assert _ask_in_a_run("run-1") == "groq"
+
+
+# --- config: what ships, and what a blank or off setting means ---------------------------
+# A variable that is set, even to "", wins over .env (load_dotenv does not override).
+def test_groq_and_gemini_back_each_other_up_and_nobody_else_is_asked():
+    code = ("import json, config; print(json.dumps([config.GROQ_LANE, config.GEMINI_LANE]"
+            " + [config.fallback_chain_for(a) for a in ('jd_analysis', 'document', 'critic')]))")
+    out = json.loads(_python(code, USE_OPENAI="0", GROQ_MODEL="groq-m", GEMINI_MODEL="gemini-m",
+                             CEREBRAS_MODEL="cerebras-m", OPENROUTER_MODEL="openrouter-m", OPENAI_MODEL="openai-m"))
+    groq_lane, gemini_lane = ["groq/groq-m", "gemini/gemini-m"], ["gemini/gemini-m", "groq/groq-m"]
+    assert out == [groq_lane, gemini_lane, groq_lane, gemini_lane, gemini_lane]
+
+
+@pytest.mark.parametrize("switch, secret, expected", [
+    ("0", "sk-stub", "False"), ("", "sk-stub", "True"), ("1", "sk-stub", "True"), ("1", "", "False"),
+], ids=["off-with-both-keys", "blank-means-on", "on", "on-without-a-key"])
+def test_the_langfuse_switch_can_turn_tracing_off_but_never_on_without_keys(switch, secret, expected):
+    assert _python("import config; print(config.LANGFUSE_ENABLED)", LANGFUSE_ENABLED=switch,
+                   LANGFUSE_PUBLIC_KEY="pk-stub", LANGFUSE_SECRET_KEY=secret) == expected
+
+
+_SETTINGS = ("BACKEND_PORT", "GEMINI_DAILY_LIMIT", "GEMINI_ALERT_THRESHOLD", "DEFAULT_RUN_ALLOWANCE",
+             "PLAN_CACHE", "THROTTLE_TRUST_IP", "STREAM_ALLOW_TOKEN_QUERY")
+
+
+@pytest.mark.parametrize("values, expected", [
+    ([""] * 7, [8000, 1500, 1200, 2, True, False, True]),
+    (["  "] * 7, [8000, 1500, 1200, 2, True, False, True]),
+    (["8100", "0", "10", "5", "0", "1", "off"], [8100, 0, 10, 5, False, True, False]),
+], ids=["blank", "spaces", "set"])
+def test_a_blank_setting_is_its_default_and_a_set_one_is_read(values, expected):
+    code = f"import json, config; print(json.dumps([getattr(config, n) for n in {_SETTINGS!r}]))"
+    assert json.loads(_python(code, **dict(zip(_SETTINGS, values)))) == expected
+
+
+@pytest.mark.parametrize("value, expected", [("1", True), (" YES ", True), ("on", True), ("true", True),
+                                             ("0", False), ("no", False), ("maybe", False)])
+@pytest.mark.parametrize("default", [True, False])
+def test_a_switch_that_is_set_ignores_its_default(monkeypatch, value, expected, default):
+    monkeypatch.setenv("A_TEST_SWITCH", value)
+    assert config._env_flag("A_TEST_SWITCH", default) is expected
+
+
+def test_validate_names_an_agent_whose_model_has_no_lane(monkeypatch):
+    def unrouted():
+        return [p for p in config.validate() if "FALLBACK_CHAINS" in p]
+
+    assert unrouted() == []                                       # the shipped assignment is complete
+    monkeypatch.setitem(config.MODEL_CONFIG, "critic", "a-model-nobody-serves")
+    (problem,) = unrouted()
+    assert "'critic'" in problem and "'a-model-nobody-serves'" in problem
+    with pytest.raises(RuntimeError, match="a-model-nobody-serves"):
+        config.validate(strict=True)
+    assert "a-model-nobody-serves (no lane)" in config.summary()
+
+
 # =============================================================================
 # scripts/run_agent.py (2026-10-14, Instruction-test.md §5.18): no test ran it.
 # Read statically or loaded without any agent import, so no model loads here.
@@ -1334,3 +1852,135 @@ def test_seeding_never_overwrites_upstream_output_or_evaluates_what_it_does_not_
         fit_report=FitReport(overall_fit=0.5),
     )
     assert mod.seed_missing(filled, "document") is filled
+
+
+def test_the_runner_adds_evidence_the_way_the_graph_does():
+    """Catches the Critic being shown only the blocks Document fetched, without the retrieved ones."""
+    from state.state import ProfileBlock, ReplaceEvidence
+    mod = _run_agent_module()
+    a, b = (ProfileBlock(source_id=i, content=f"block {i}") for i in "ab")
+    state = GraphState(evidence=[a], prompt_versions={"profile": 5})
+
+    after = mod.thread_output(state, {"evidence": [b, a], "prompt_versions": {"critic": 2}})
+    assert after.evidence == [a, b]
+    assert after.prompt_versions == {"profile": 5, "critic": 2}
+    assert mod.thread_output(state, {"evidence": ReplaceEvidence([b])}).evidence == [b]
+    assert mod.thread_output(state, {"job_description": "JD"}).evidence == [a]
+    assert state.evidence == [a]                                  # the earlier state is not changed
+
+
+# =============================================================================
+# scripts/dev.py: no credential in its output, and no service left running
+# =============================================================================
+@pytest.fixture
+def dev(monkeypatch, tmp_path):
+    monkeypatch.setenv("BACKEND_PORT", "8000")                    # read at import, else from .env
+    spec = importlib.util.spec_from_file_location("dev_script", ROOT / "scripts" / "dev.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "ROOT", tmp_path)
+    monkeypatch.setattr(module, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(module.signal, "signal", lambda *_a: None)   # supervise() must not take over pytest's Ctrl-C
+    return module
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("GET /s?token=abc123 HTTP/1.1", "GET /s?token=*** HTTP/1.1"),
+    ('open "/s?ticket=abc123" failed', 'open "/s?ticket=***" failed'),
+    ("/s?after=3&token=abc123&x=1", "/s?after=3&token=***&x=1"),
+    ("/s?Token=a&ticket=b", "/s?Token=***&ticket=***"),
+    ("GET /api/tokens?limit=5 200", "GET /api/tokens?limit=5 200"),
+    ("wrong token: expired", "wrong token: expired"),
+])
+def test_redact_masks_a_credential_and_nothing_else(dev, line, expected):
+    assert dev.redact(line) == expected
+
+
+def test_a_services_credentials_reach_neither_its_log_file_nor_the_terminal(dev, tmp_path, capsys):
+    lines = ['INFO: 127.0.0.1:5 - "GET /api/runs/r1/stream?ticket=SECRET1 HTTP/1.1" 200 OK',
+             "Traceback: /api/runs/r1/stream?token=SECRET2"]
+    svc = dev.Service("backend", [sys.executable, "-c", "import sys; print(sys.argv[1])", "\n".join(lines)],
+                      "", tmp_path)
+    svc.start("test")
+    svc.proc.wait(timeout=60)
+    svc._thread.join(timeout=60)
+    shown, saved = capsys.readouterr().out, svc.log_path.read_text()
+    for text in (shown, saved):
+        assert "SECRET" not in text
+        assert "ticket=***" in text and "token=***" in text
+    assert svc.calls == {"GET /api/runs/r1/stream": 1}
+
+
+def _supervised(dev, tmp_path, second_cmd):
+    """supervise() over a long-running service and `second_cmd`: (exit code, first, second)."""
+    services = [dev.Service("first", [sys.executable, "-c", "import time; time.sleep(30)"], "", tmp_path),
+                dev.Service("second", second_cmd, "", tmp_path)]
+    try:
+        return dev.supervise(services), *services
+    finally:
+        for svc in services:
+            if svc.proc and svc.proc.poll() is None:
+                svc.proc.kill()
+                svc.proc.wait(timeout=10)
+                svc.proc.returncode = "left running"              # so the test sees it
+
+
+def test_a_service_that_cannot_start_stops_the_ones_already_running(dev, tmp_path):
+    code, first, second = _supervised(dev, tmp_path, [str(tmp_path / "no_such_program")])
+    assert code == 1
+    assert second.proc is None
+    assert first.proc.returncode == -dev.signal.SIGTERM
+
+
+@pytest.mark.parametrize("child_code, expected", [(3, 3), (0, 1)])
+def test_a_service_that_ends_stops_the_others_and_is_never_a_success(dev, tmp_path, child_code, expected):
+    code, first, _ = _supervised(dev, tmp_path, [sys.executable, "-c", f"raise SystemExit({child_code})"])
+    assert code == expected
+    assert first.proc.returncode == -dev.signal.SIGTERM
+
+
+# =============================================================================
+# utils/setup_kb_prep.py + utils/generate_kb_data.py: an interrupted write (#47)
+# =============================================================================
+def _fail_replacing(monkeypatch, name=None):
+    """The last step of an atomic write fails, for the file called `name` or for all."""
+    real = os.replace
+
+    def replace(src, dst):
+        if name is None or Path(dst).name == name:
+            raise OSError("disk full")
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+
+
+@pytest.mark.parametrize("target", ["do_not_claim/do_not_claim.txt", "learning/jd_analysis/corrections.json"])
+def test_an_interrupted_prep_keeps_the_old_file_whole(monkeypatch, tmp_path, target):
+    from utils import generate_kb_data, setup_kb_prep
+    kb = tmp_path / "kb"
+    generate_kb_data.generate(n=2, small=1, agent_n=1, seed=5, kb_dir=kb)
+    monkeypatch.setattr(setup_kb_prep, "KB", kb)
+    setup_kb_prep.prep()
+    before = (kb / target).read_bytes()
+
+    # New input, so a finished second run would change both files.
+    (kb / "do_not_claim" / "do_not_claim.json").write_text('{"forbidden_claims": [{"claim": "A new claim"}]}')
+    (kb / "learning" / "correction_records.json").write_text('[{"correction_id": "new-1", "agent_name": "jd_analysis"}]')
+    with monkeypatch.context() as broken:
+        _fail_replacing(broken, Path(target).name)
+        with pytest.raises(OSError, match="disk full"):
+            setup_kb_prep.prep()
+    assert (kb / target).read_bytes() == before
+
+    setup_kb_prep.prep()                                          # and the next run gets there
+    assert (kb / target).read_bytes() != before
+
+
+def test_an_interrupted_generation_keeps_the_old_file_whole(monkeypatch, tmp_path):
+    from utils import generate_kb_data
+    generate_kb_data.generate(n=2, small=1, agent_n=1, seed=1, kb_dir=tmp_path)
+    files = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    _fail_replacing(monkeypatch)
+    with pytest.raises(OSError, match="disk full"):
+        generate_kb_data.generate(n=2, small=1, agent_n=1, seed=2, kb_dir=tmp_path)
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == files   # no torn file, no stray one

@@ -14,6 +14,34 @@ from pathlib import Path
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _no_tracing(monkeypatch):
+    """No test sends a trace: with Langfuse keys in .env, a test on the live path would."""
+    import config
+    monkeypatch.setattr(config, "LANGFUSE_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_gemini_count(monkeypatch, tmp_path_factory):
+    """No test adds to the real daily Gemini count (DEC-516). A test that sets its own
+    CHECKPOINT_DB keeps the count beside that file, as the code does."""
+    import config
+    from agents import gemini_budget
+    real_db, real_path = config.CHECKPOINT_DB, gemini_budget._db_path
+    spare = tmp_path_factory.mktemp("llm_usage") / "llm_usage.sqlite"
+    monkeypatch.setattr(gemini_budget, "_db_path",
+                        lambda: spare if config.CHECKPOINT_DB == real_db else real_path())
+
+
+@pytest.fixture(autouse=True)
+def _no_real_log_plane(monkeypatch, tmp_path_factory):
+    """No test writes to logs/logplane/: a scripted live call inside a graph now leaves a
+    line there (DEC-517). A test or fixture that sets its own LOG_DIR still wins."""
+    from backend import logplane
+    monkeypatch.setattr(logplane, "LOG_DIR", tmp_path_factory.mktemp("logplane"))
+
+
 RESULTS_DIR = Path(__file__).resolve().parent / "logs" / "testruns"
 _results: dict[str, dict] = {}
 _started = time.time()
