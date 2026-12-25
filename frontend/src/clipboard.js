@@ -18,10 +18,12 @@ export async function copyText(text) {
     ta.style.position = "fixed";
     ta.style.opacity = "0";
     document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(ta);
-    return ok;
+    try {
+      ta.select();
+      return document.execCommand("copy");
+    } finally {
+      ta.remove(); // it may hold a token: never left in the page
+    }
   } catch {
     return false;
   }

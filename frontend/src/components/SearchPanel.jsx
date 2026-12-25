@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { post } from "../api.js";
 
 // Evidence search — a live query against the same knowledge index the agents
@@ -14,21 +14,35 @@ const COLLECTIONS = [
 // width and "-40 match" means nothing to a reader, so both show 0.
 const matchPct = (score) => Math.max(0, Math.min(100, Math.round(score * 100)));
 
-export default function SearchPanel() {
+export default function SearchPanel({ deletedAccounts = 0 }) {
   const [query, setQuery] = useState("");
   const [collection, setCollection] = useState("profile");
   const [hits, setHits] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
 
+  const latest = useRef(0); // replies from an older search are dropped
+  // Hits can quote a deleted account's entries.
+  useEffect(() => {
+    if (!deletedAccounts) return;
+    latest.current += 1; // a search still out may answer with their text
+    setHits(null);
+    setBusy(false);
+  }, [deletedAccounts]);
+
   const search = async () => {
+    const mine = ++latest.current;
     setBusy(true);
     setError(null);
     try {
       const res = await post("/search", { query, collection, k: 5 });
+      if (latest.current !== mine) return;
       setHits(res.hits);
     } catch (e) {
-      setError(String(e.message || e));
+      if (latest.current !== mine) return;
+      // 409 = index built with another embedding model: its detail says what to do.
+      setError(e.detail || String(e.message || e));
+      setHits(null); // the last query's hits are not this one's
     }
     setBusy(false);
   };

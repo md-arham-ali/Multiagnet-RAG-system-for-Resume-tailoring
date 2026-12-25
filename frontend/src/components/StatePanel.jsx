@@ -1,6 +1,6 @@
 import React from "react";
 import { AGENT_TITLES } from "./AgentGraph.jsx";
-import { STUB_NOTE } from "../copy.js";
+import { CV_TEXT_ERASED, STUB_NOTE } from "../copy.js";
 
 // ---------- small shared pieces ----------
 const Chip = ({ children, tone = "default" }) => (
@@ -75,10 +75,16 @@ function CvLines({ tree, links }) {
   );
 }
 
+// The steps whose output is built from the CV.
+const ERASED_NODES = ["cv_link", "document", "critic", "verifier"];
+
 // ---------- one renderer per agent artifact (shared with GateScreen/Drawer) ----------
 // `detail` is set by the drawer only, for artifacts too long to show in full on a card.
-export function renderArtifact(node, artifact, { detail = false } = {}) {
+// `erased`: the run's CV was deleted, so what these steps wrote is gone (DEC-401).
+export function renderArtifact(node, artifact, { detail = false, erased = false } = {}) {
   if (!artifact) return <div className="text-[#5c5f66] text-[12px]">no output yet</div>;
+  if (erased && ERASED_NODES.includes(node))
+    return <div className="text-[#5c5f66] text-[12px]">{CV_TEXT_ERASED}</div>;
   const a = artifact;
 
   if (node === "jd_analysis" && a.requirements)
@@ -240,23 +246,30 @@ export function renderArtifact(node, artifact, { detail = false } = {}) {
   );
 }
 
-// Friendly card titles per agent output. The profile is the shared one, not the
-// user's own yet (EVIDENCE_SHARED in copy.js).
+// Friendly card titles per agent output. The evidence is the sample profile plus
+// the user's own entries, not a complete profile of their own (EVIDENCE_SHARED in
+// copy.js).
 const CARD_TITLES = {
   jd_analysis: "Job requirements",
   profile: "Evidence retrieved",
-  profile_enrich: "Answers added to the shared profile",
+  profile_enrich: "Answers added to your entries",
   matching: "Fit report",
-  cv_link: "Your CV, checked against the shared profile",
+  cv_link: "Your CV, checked against the profile",
   document: "Draft document",
   critic: "Review",
   verifier: "Fact check",
   evaluation: "Scores",
 };
 
+// The titles that would say "your" about another account's run.
+const FOREIGN_CARD_TITLES = {
+  profile_enrich: "Answers added to that account's entries",
+  cv_link: "Their CV, checked against the profile",
+};
+
 // The live run state — one card per agent that has produced output so far.
 // `stubs` is the backend's own per-node stub flag, keyed the same as artifacts.
-export default function StatePanel({ artifacts, stubs = {}, onOpenDetail }) {
+export default function StatePanel({ artifacts, stubs = {}, onOpenDetail, foreign = false, erased = false }) {
   const nodes = Object.keys(CARD_TITLES).filter((n) => artifacts[n]);
   if (!nodes.length)
     return (
@@ -270,7 +283,7 @@ export default function StatePanel({ artifacts, stubs = {}, onOpenDetail }) {
         <div key={n} className="border border-[#26282e] bg-[#131518] rounded p-3">
           <div className="flex justify-between items-center mb-1.5">
             <span className="text-[12px] text-[#85888f]">
-              {CARD_TITLES[n]} <span className="text-[#5c5f66]">· {AGENT_TITLES[n]}</span>
+              {(foreign && FOREIGN_CARD_TITLES[n]) || CARD_TITLES[n]} <span className="text-[#5c5f66]">· {AGENT_TITLES[n]}</span>
             </span>
             <button
               onClick={() => onOpenDetail(n)}
@@ -282,7 +295,7 @@ export default function StatePanel({ artifacts, stubs = {}, onOpenDetail }) {
           {stubs[n] && (
             <div className="text-[11px] text-[#e8b44c] mb-1.5">⚑ {STUB_NOTE}</div>
           )}
-          {renderArtifact(n, artifacts[n])}
+          {renderArtifact(n, artifacts[n], { erased })}
         </div>
       ))}
     </div>

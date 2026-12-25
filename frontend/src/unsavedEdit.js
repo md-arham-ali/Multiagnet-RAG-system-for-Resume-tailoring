@@ -1,28 +1,28 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
-// The text of an edit of the CV that is on screen and not saved, or null.
-// GateScreen holds one while you edit at the final review. Pipeline holds one
-// after a run ends mid-edit, kept on screen so it can be copied (Round 32).
-// The logout item and "new run" read it before throwing it away; the browser's
-// leave-page prompt can't catch those, because it fires only on a reload or a
-// closed tab. Module scope, like api.js's token: one is on screen at a time, and
-// readers only need it at the moment of a click, so nothing re-renders on it.
-let unsaved = null;
+// The edits of a CV that are in this page and not saved. GateScreen holds the one
+// being typed at the final review; Pipeline holds those whose review is not on
+// screen (a Resume under way, a run that ended mid-edit, a review answered from
+// elsewhere). The logout item and "new run" read this before throwing them away;
+// the browser's leave-page prompt can't catch those, because it fires only on a
+// reload or a closed tab. Module scope, like api.js's token: readers only need it
+// at the moment of a click, so nothing re-renders on it. One entry per holder, so
+// one releasing its text leaves the others'.
+const held = new Map();
 
 export function hasUnsavedEdit() {
-  return unsaved !== null;
+  return held.size > 0;
 }
 
-export function unsavedEditText() {
-  return unsaved;
+export function unsavedEditTexts() {
+  return [...held.values()].flat();
 }
 
-// Holds `text` as the unsaved edit while it isn't null, and asks before a
-// reload or a closed tab drops it. null releases both. When one holder unmounts
-// as another mounts (the review closing as a run ends), React runs the old
-// cleanup before the new effect, so the new text is what stays.
-export function useUnsavedEdit(text) {
-  const holding = text != null;
+// Holds `value` (a text, or a list of them) while it is neither null nor empty,
+// and asks before a reload or a closed tab drops it.
+export function useUnsavedEdit(value) {
+  const holding = value != null && value.length > 0;
+  const key = useRef({});
   useEffect(() => {
     if (!holding) return;
     const warn = (e) => {
@@ -34,9 +34,10 @@ export function useUnsavedEdit(text) {
   }, [holding]);
   useEffect(() => {
     if (!holding) return;
-    unsaved = text;
+    const mine = key.current;
+    held.set(mine, value);
     return () => {
-      unsaved = null;
+      held.delete(mine);
     };
-  }, [holding, text]);
+  }, [holding, value]);
 }

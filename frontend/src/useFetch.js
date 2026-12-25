@@ -22,18 +22,23 @@ export function useFetch(path, { active = true, once = true } = {}) {
     fetched.current = true;
 
     let cancelled = false;
+    let done = false;
     setState((s) => ({ ...s, loading: true, error: null }));
     get(path)
       .then((data) => {
+        done = true;
         if (!cancelled) setState({ data, error: null, loading: false });
       })
       .catch((error) => {
+        done = true;
         if (cancelled) return;
         fetched.current = false; // a failure must not count as "already fetched"
         setState({ data: null, error, loading: false });
       });
     return () => {
       cancelled = true;
+      // Dropped before it answered (the view was left): it must be asked again.
+      if (!done) fetched.current = false;
     };
   }, [path, active, once, nonce]);
 

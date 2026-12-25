@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
-import { upload, post, del } from "../api.js";
+import { upload, get, post, del } from "../api.js";
 import { useAuth } from "../AuthContext.jsx";
 import { useCv } from "../CvContext.jsx";
+import { onSignOut } from "../signOut.js";
 import CvPreview from "./CvPreview.jsx";
 import {
   CV_NONE,
@@ -10,10 +11,33 @@ import {
   CV_READING,
   CV_CHECK_FAILED,
   CV_DELETE_CONFIRM,
-  CV_ERRORS,
+  CV_DELETE_KEEPS_TAILORED,
+  CV_DELETE_OPEN_RUNS,
+  CV_UPLOAD_GONE,
+  CV_STORED_CURRENT,
+  CV_STORED_KEPT,
+  CV_ERRORS, CV_CONFIRM_NO_REPLY, CV_DELETE_NO_REPLY,
 } from "../copy.js";
 
 const MAX_BYTES = 5 * 1024 * 1024;
+
+// Deletes an unconfirmed upload. A preview can be stale (confirmed in another tab
+// or on another device, or by a request whose reply was lost), so the server is
+// told to delete only while the upload is still pending (`pending_only`, DEC-290).
+// The current CV is asked for first too: a server without the flag ignores it.
+// No answer, no delete; the next upload evicts a pending file anyway. One at a
+// time, and uploads wait for them, so a late delete can't remove the same file
+// just sent again. `as`: the credential, at a sign-out.
+let tidying = Promise.resolve();
+function removePending(id, as) {
+  tidying = tidying
+    .then(async () => {
+      const now = await get("/profile/cv", as);
+      if (now?.cv?.id !== id) await del(`/profile/cv/${encodeURIComponent(id)}?pending_only=1`, as);
+    })
+    .catch(() => {});
+  return tidying;
+}
 
 // Checked before anything is sent; the server checks both again (413 / 415).
 // By magic bytes, not extension: a renamed .docx is still not a PDF.
@@ -49,11 +73,15 @@ const smallButton =
 // drag-and-drop, the upload → read → preview → use flow, and (in Account) delete.
 // The current CV only changes on "Use this CV", so a failed or cancelled upload
 // leaves the previous one in place.
-export default function CvStrip({ allowDelete = false }) {
+export default function CvStrip({ allowDelete = false, onOpenRuns }) {
   const { identity } = useAuth();
-  const { status, cv, error: checkError, reload, setCurrent } = useCv();
+  const { status, cv, error: checkError, reload, setCurrent, deletedCv, noteDeleted, noteChange, settledCv } = useCv();
   const inputRef = useRef(null);
   const pendingRef = useRef(null);
+  const savingRef = useRef(false); // "Use this CV" is in flight
+  const uploadRef = useRef(null); // the upload in flight, as a promise
+  const claimedRef = useRef(false); // a sign-out has taken that upload over
+  const mountedRef = useRef(true);
   const [phase, setPhase] = useState("idle"); // idle | uploading | reading | preview | saving
   const [progress, setProgress] = useState(0);
   const [pending, setPendingState] = useState(null); // {cv, preview}: uploaded, not yet current
@@ -61,6 +89,7 @@ export default function CvStrip({ allowDelete = false }) {
   const [dragging, setDragging] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [inUse, setInUse] = useState(false); // the delete was refused: an unfinished run uses the CV
 
   const setPending = (p) => {
     pendingRef.current = p;
@@ -78,19 +107,70 @@ export default function CvStrip({ allowDelete = false }) {
   // Never the current CV: ids are content hashes, so re-uploading the same PDF
   // comes back under the current CV's own id (the server keeps it as it is), and
   // deleting that "upload" would delete the CV every run uses.
-  const discard = (p) => {
+  // The server says what it stored (`stored`): only "pending" is an unconfirmed
+  // new file. "current" / "kept" are an earlier confirmed CV — never delete those,
+  // not even when it isn't the current one (a run may still read it). An older
+  // server sends no `stored`; then the current-CV check above is all there is.
+  // Never while it is being confirmed either: that one is about to be current.
+  const discardable = (p) => {
     const id = p?.cv?.id;
-    if (id && id !== currentIdRef.current) del(`/profile/cv/${encodeURIComponent(id)}`).catch(() => {});
+    if (!id || id === currentIdRef.current || savingRef.current) return null;
+    if (p.stored !== undefined && p.stored !== "pending") return null;
+    return id;
+  };
+
+  const discard = (p, as) => {
+    const id = discardable(p);
+    return id ? removePending(id, as) : tidying;
   };
 
   // Starting a run unmounts the Pipeline strip; don't leave its upload behind.
-  useEffect(() => () => discard(pendingRef.current), []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      discard(pendingRef.current);
+    };
+  }, []);
+  // Signing out unmounts it too, but only after the credential is gone, so this
+  // runs first. An upload still on its way is waited for. The ref is cleared so
+  // the unmount sends no second delete.
+  useEffect(
+    () =>
+      onSignOut(async (as) => {
+        const waiting = pendingRef.current;
+        const sending = uploadRef.current;
+        pendingRef.current = null;
+        if (sending) claimedRef.current = true;
+        const uploaded = sending ? await sending.catch(() => null) : null;
+        await discard(uploaded || waiting, as);
+      }),
+    []
+  );
+
+  // A preview of a deleted CV, here or on the other strip, can no longer be
+  // confirmed, and it shows the CV's text.
+  useEffect(() => {
+    if (deletedCv && pendingRef.current?.cv?.id === deletedCv.id) {
+      setPending(null);
+      setPhase("idle");
+    }
+  }, [deletedCv]);
+
+  // Confirmed or cancelled from the list of other CVs: this preview is over.
+  useEffect(() => {
+    if (settledCv && pendingRef.current?.cv?.id === settledCv.id) {
+      setPending(null);
+      setPhase("idle");
+    }
+  }, [settledCv]);
 
   const canUpload = status === "ready" && (phase === "idle" || phase === "preview");
 
   const pick = async (file) => {
     if (!file || !canUpload) return;
     setError(null);
+    setInUse(false);
     setConfirmDelete(false);
     const reject = await clientReject(file);
     if (reject) {
@@ -102,35 +182,62 @@ export default function CvStrip({ allowDelete = false }) {
     setProgress(0);
     setPhase("uploading");
     try {
-      const res = await upload("/profile/cv", file, (p) => {
+      await tidying;
+      if (!mountedRef.current) return; // gone before anything was sent
+      claimedRef.current = false;
+      uploadRef.current = upload("/profile/cv", file, (p) => {
         setProgress(p);
         if (p >= 1) setPhase("reading");
       });
+      const res = await uploadRef.current;
       if (!res?.cv?.id) throw new Error("the server did not return the uploaded CV");
+      // Start or a Resume removed the strip mid-upload: no preview will show.
+      if (!mountedRef.current) {
+        if (!claimedRef.current) discard(res);
+        return;
+      }
       setPending(res);
       setPhase("preview");
+      noteChange(); // the upload replaced any earlier unconfirmed one
     } catch (err) {
       setError(errorText(err));
       setPhase("idle");
+      noteChange(); // the previewed upload this one replaced is gone already
+    } finally {
+      uploadRef.current = null;
     }
   };
 
   const useThis = async () => {
     setPhase("saving");
     setError(null);
+    savingRef.current = true;
     try {
       const res = await post(`/profile/cv/${encodeURIComponent(pending.cv.id)}/confirm`);
       setCurrent(res?.cv || pending.cv);
       setPending(null);
       setPhase("idle");
     } catch (err) {
-      setError(errorText(err));
-      setPhase("preview");
+      // 403: no longer in this account's list — cancelled, replaced or deleted
+      // elsewhere. 409: a newer upload replaced it (DEC-424). This preview can
+      // never be confirmed, so drop it.
+      if (err.status === 403 || err.status === 409) {
+        setPending(null);
+        setPhase("idle");
+        setError(err.status === 403 ? CV_UPLOAD_GONE : err.detail);
+        reload();
+      } else {
+        setError(err.status === 0 ? CV_CONFIRM_NO_REPLY : errorText(err));
+        setPhase("preview");
+      }
+    } finally {
+      savingRef.current = false;
     }
   };
 
   const cancel = () => {
-    discard(pending);
+    // Then re-read: a "Use this CV" whose reply was lost may have gone through.
+    discard(pending).then(reload);
     setPending(null);
     setPhase("idle");
   };
@@ -138,12 +245,32 @@ export default function CvStrip({ allowDelete = false }) {
   const remove = async () => {
     setDeleting(true);
     setError(null);
-    try {
-      await del(`/profile/cv/${encodeURIComponent(cv.id)}`);
-      setCurrent(null);
+    setInUse(false);
+    const id = cv.id;
+    const gone = () => {
       setConfirmDelete(false);
+      noteDeleted(id);
+      // Then re-read: this view can be stale, and the CV just deleted may no
+      // longer have been the current one.
+      setCurrent(null);
+      reload();
+    };
+    try {
+      await del(`/profile/cv/${encodeURIComponent(id)}`);
+      gone();
     } catch (err) {
-      setError(errorText(err));
+      // 403: that CV is already gone (deleted elsewhere).
+      if (err.status === 403) gone();
+      else if (err.status === 0) {
+        // The reply was lost: the delete may have gone through, so look.
+        const now = await get("/profile/cv").catch(() => null);
+        if (now && now.cv?.id !== id) gone();
+        else setError(CV_DELETE_NO_REPLY);
+      } else {
+        // 409 / 503: the server's own sentence says what to do.
+        setError(err.detail || errorText(err));
+        setInUse(err.status === 409);
+      }
     } finally {
       setDeleting(false);
     }
@@ -225,9 +352,11 @@ export default function CvStrip({ allowDelete = false }) {
         </div>
       )}
 
-      {confirmDelete && (
+      {confirmDelete && cv && (
         <div className="flex items-center gap-3 mt-2 text-[12px]">
-          <span className="text-[#e8b44c]">{CV_DELETE_CONFIRM}</span>
+          <span className="text-[#e8b44c] min-w-0">
+            {CV_DELETE_CONFIRM} {CV_DELETE_KEEPS_TAILORED}
+          </span>
           <button
             disabled={deleting}
             onClick={remove}
@@ -241,11 +370,21 @@ export default function CvStrip({ allowDelete = false }) {
         </div>
       )}
 
-      {error && <div className="text-[12px] text-[#f87171] mt-2">{error}</div>}
+      {error && (
+        <div className="text-[12px] text-[#f87171] mt-2">
+          {error}
+          {inUse && onOpenRuns && (
+            <button onClick={onOpenRuns} className="ml-2 underline text-[#85888f] hover:text-[#d7d9de]">
+              {CV_DELETE_OPEN_RUNS}
+            </button>
+          )}
+        </div>
+      )}
 
       {pending && (phase === "preview" || phase === "saving") && (
         <CvPreview
           filename={pending.cv.filename}
+          note={pending.stored === "current" ? CV_STORED_CURRENT : pending.stored === "kept" ? CV_STORED_KEPT : null}
           preview={pending.preview}
           busy={phase === "saving"}
           onUse={useThis}

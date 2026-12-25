@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { post, put } from "../api.js";
+import { post, put, del } from "../api.js";
 import { useFetch } from "../useFetch.js";
 import Failed from "./Failed.jsx";
 import SectionTracker from "./SectionTracker.jsx";
@@ -7,7 +7,8 @@ import PreviewPanel from "./PreviewPanel.jsx";
 import { useAuth } from "../AuthContext.jsx";
 import {
   BUILD_PROFILE_HELP, BUILD_PROFILE_HELP_ADMIN, BUILD_PROFILE_SAVED, BUILD_PROFILE_SAVED_ADMIN,
-  BUILD_PROFILE_GAP_NOTE, BUILD_PROFILE_NOT_YOURS,
+  ENTRY_GONE_OTHERS, BUILD_PROFILE_GAP_NOTE, BUILD_PROFILE_GAP_TAG, BUILD_PROFILE_NOT_YOURS, ENTRY_DELETE,
+  ENTRY_DELETE_CONFIRM, ENTRY_DELETE_CONFIRM_OTHERS, ENTRY_DELETE_YES, ENTRY_DELETE_NO, ENTRY_GONE_ON_SAVE,
 } from "../copy.js";
 
 // The conversational knowledge-base feeder. One question, one answer, one
@@ -69,7 +70,7 @@ const SECTIONS = [
   },
 ];
 
-export default function BuildProfile({ active }) {
+export default function BuildProfile({ active, deletedAccounts = 0, deletedId }) {
   // The list is owner-scoped server-side: the admin gets every account's
   // entries, anyone else only their own. The wording follows (copy.js).
   const { identity } = useAuth();
@@ -83,12 +84,21 @@ export default function BuildProfile({ active }) {
   // edit button below only ever reached what you had typed since the last page
   // load — and editing is the only path that re-embeds a correction into the
   // profile collection, so a reload made your own entries uncorrectable.
-  const { data: stored, error: loadError, reload } = useFetch("/profile/entries", { active });
+  const { data: stored, error: loadError, reload } = useFetch("/profile/entries", { active, once: false });
   const [saved, setSaved] = useState([]);
   const [input, setInput] = useState("");
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState(null);
+  const [confirmId, setConfirmId] = useState(null); // the row asking "delete?"
+  const [deletingId, setDeletingId] = useState(null);
+  const [deleteError, setDeleteError] = useState(null);
+  const removedRef = useRef(new Set()); // deleted here: a late fetch must not bring one back
+  const entryIdRef = useRef(null); // the entry in the form now, for a delete that lands later
+  entryIdRef.current = entryId;
+  const [listNotice, setListNotice] = useState(null);
   const inputRef = useRef(null);
+  const savedSinceRef = useRef(new Set()); // saved here since the list was last asked for
+  const entryOwnerRef = useRef(null); // the open entry's account: its row may leave the list
 
   const section = SECTIONS[sectionIdx];
   const qIdx = editingIdx ?? exchanges.length;
@@ -99,20 +109,42 @@ export default function BuildProfile({ active }) {
   const record = {};
   for (const ex of exchanges) {
     const spec = section.questions.find((s) => s.key === ex.key);
+    if (ex.a === "") continue; // a question this entry never had an answer to
     record[ex.key] = spec?.list ? ex.a.split(",").map((s) => s.trim()).filter(Boolean) : ex.a;
   }
 
   useEffect(() => inputRef.current?.focus(), [qIdx, sectionIdx]);
 
   useEffect(() => {
+    savedSinceRef.current.clear(); // the read that starts now includes them
+  }, [active, deletedAccounts]);
+
+  useEffect(() => {
     if (!stored?.entries) return;
-    // Merge rather than replace: a slow fetch must not drop an entry saved
-    // while it was in flight. Ours win — they are the newer copy.
+    // The server's list replaces ours, so an entry edited or deleted elsewhere
+    // doesn't linger. A save made while it was in flight is kept: it is newer.
     setSaved((prev) => {
-      const mine = new Set(prev.map((e) => e.id));
-      return [...stored.entries.filter((e) => !mine.has(e.id)), ...prev];
+      const newer = prev.filter((e) => savedSinceRef.current.has(e.id));
+      const mine = new Set(newer.map((e) => e.id));
+      return [...stored.entries.filter((e) => !mine.has(e.id) && !removedRef.current.has(e.id)), ...newer];
     });
   }, [stored]);
+
+  // The admin's list holds every account's entries: drop the deleted one's, and
+  // one of theirs open in the form. If the delete got no answer and did not
+  // happen, the fetch brings the rows back.
+  useEffect(() => {
+    if (!deletedAccounts) return;
+    if (entryId && entryOwnerRef.current === deletedId) {
+      setEntryId(null);
+      setEditingIdx(null);
+      setExchanges([]);
+      setInput("");
+      setSaveError(null);
+    }
+    setSaved((prev) => prev.filter((e) => e.owner !== deletedId));
+    reload();
+  }, [deletedAccounts]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const submit = () => {
     if (!input.trim()) return;
@@ -135,15 +167,58 @@ export default function BuildProfile({ active }) {
       const res = entryId
         ? await put(`/profile/entries/${entryId}`, body)
         : await post("/profile/entries", body);
+      savedSinceRef.current.add(res.id);
       setSaved((prev) => [...prev.filter((e) => e.id !== res.id), { ...res, section: section.id }]);
       setExchanges([]);
       setEntryId(null);
     } catch (err) {
       // Without this the form silently freezes: nothing clears, and the Save
       // button stays live as though it had never been pressed.
-      setSaveError(err.status === 403 ? BUILD_PROFILE_NOT_YOURS : err.message || "could not save this entry");
+      if (err.status === 404 && entryId) {
+        const others = isAdmin && entryOwnerRef.current !== identity?.profile_id;
+        drop(entryId);
+        setEntryId(null);
+        if (others) {
+          setExchanges([]);
+          setListNotice(ENTRY_GONE_OTHERS);
+        } else {
+          setSaveError(ENTRY_GONE_ON_SAVE);
+        }
+      } else {
+        setSaveError(err.status === 403 ? BUILD_PROFILE_NOT_YOURS : err.detail || err.message || "could not save this entry");
+      }
     } finally {
       setSaving(false);
+    }
+  };
+
+  const drop = (id) => {
+    removedRef.current.add(id);
+    setSaved((prev) => prev.filter((e) => e.id !== id));
+  };
+
+  const removeEntry = async (id) => {
+    setDeletingId(id);
+    setDeleteError(null);
+    try {
+      await del(`/profile/entries/${encodeURIComponent(id)}`);
+    } catch (err) {
+      // 404: already deleted, which is what was asked for.
+      if (err.status !== 404) {
+        setDeleteError(err.status === 403 ? BUILD_PROFILE_NOT_YOURS : err.detail || err.message || "could not delete");
+        setDeletingId(null);
+        return;
+      }
+    }
+    drop(id);
+    setConfirmId(null);
+    setDeletingId(null);
+    // It was open in the form: that copy has nothing to update any more.
+    if (id === entryIdRef.current) {
+      setEntryId(null);
+      setExchanges([]);
+      setEditingIdx(null);
+      setSaveError(null);
     }
   };
 
@@ -162,21 +237,24 @@ export default function BuildProfile({ active }) {
     if (sIdx === -1) return;
     const sec = SECTIONS[sIdx];
     setSectionIdx(sIdx);
-    setExchanges(
-      sec.questions
-        .filter((s) => entry.record[s.key] != null)
-        .map((s) => ({
-          key: s.key,
-          q: s.q,
-          a: Array.isArray(entry.record[s.key]) ? entry.record[s.key].join(", ") : entry.record[s.key],
-        }))
-    );
+    // One exchange per question, in order: the form is positional, so an entry
+    // made elsewhere with a key missing would otherwise ask the wrong question and
+    // store the answer under the wrong key. A missing answer is "" and is asked.
+    const rebuilt = sec.questions.map((s) => {
+      const v = entry.record[s.key];
+      return { key: s.key, q: s.q, a: v == null ? "" : Array.isArray(v) ? v.join(", ") : String(v) };
+    });
+    const gap = rebuilt.findIndex((x) => x.a === "");
+    setExchanges(rebuilt);
     setEntryId(entry.id);
-    setEditingIdx(null);
+    entryOwnerRef.current = entry.owner;
+    setEditingIdx(gap === -1 ? null : gap);
+    setSaveError(null);
+    setListNotice(null);
   };
 
   return (
-    <div className="p-6 max-w-5xl space-y-4">
+    <div className="p-4 md:p-6 max-w-5xl space-y-4">
       <div className="flex items-baseline justify-between">
         <h1 className="text-[15px] text-[#d7d9de]">Build Profile</h1>
         <span className="text-[11px] text-[#5c5f66]">{isAdmin ? BUILD_PROFILE_HELP_ADMIN : BUILD_PROFILE_HELP}</span>
@@ -184,7 +262,7 @@ export default function BuildProfile({ active }) {
 
       <SectionTracker sections={SECTIONS} currentIdx={sectionIdx} doneIds={doneIds} />
 
-      <div className="grid grid-cols-[1fr_300px] gap-4 items-start">
+      <div className="grid grid-cols-1 md:grid-cols-[1fr_300px] gap-4 items-start">
         {/* the conversation: system asks left, you answer right; click an answer to change it */}
         <div className="border border-[#26282e] bg-[#131518] rounded p-4 space-y-3">
           {exchanges.map((ex, i) => (
@@ -227,7 +305,7 @@ export default function BuildProfile({ active }) {
             <div className="flex items-center gap-3 pt-2 border-t border-[#26282e]">
               <button
                 onClick={save}
-                disabled={saving}
+                disabled={saving || (!!entryId && deletingId === entryId)}
                 className="px-4 py-1.5 rounded bg-[#d7d9de] text-[#0b0c0e] text-[13px] hover:bg-white disabled:opacity-40"
               >
                 {saving ? "saving…" : entryId ? "Update entry" : "Save entry"}
@@ -238,7 +316,7 @@ export default function BuildProfile({ active }) {
           )}
 
           {!finished && exchanges.length === 0 && saved.some((e) => e.section === section.id) && (
-            <div className="text-[11px] text-[#5c5f66]">adding another {section.label.toLowerCase()} entry</div>
+            <div className="text-[11px] text-[#5c5f66]">adding another entry under {section.label}</div>
           )}
 
           {exchanges.length === 0 && (
@@ -263,10 +341,11 @@ export default function BuildProfile({ active }) {
         <div className="border border-[#26282e] bg-[#131518] rounded p-3">
           <div className="text-[12px] text-[#85888f] mb-2">
             {isAdmin ? BUILD_PROFILE_SAVED_ADMIN : BUILD_PROFILE_SAVED}{" "}
-            <span className="text-[#5c5f66]">· click edit to correct one</span>
+            <span className="text-[#5c5f66]">· edit to correct one, delete to remove it</span>
           </div>
           {saved.map((e) => (
-            <div key={e.id} className="flex items-center gap-3 py-0.5 text-[12px]">
+            <React.Fragment key={e.id}>
+            <div className="flex items-center gap-3 py-0.5 text-[12px]">
               <span className="text-[#5c5f66] w-24">{e.section}</span>
               <span className="text-[#d7d9de] flex-1 truncate">
                 {e.record?.title ||
@@ -274,19 +353,67 @@ export default function BuildProfile({ active }) {
                   e.record?.institution ||
                   e.record?.company ||
                   e.record?.activity_name ||
+                  (e.section === "gap_answers" ? e.record?.requirement : null) ||
                   "(untitled entry)"}
               </span>
-              <button onClick={() => editSaved(e)} className="text-[#5c5f66] hover:text-[#d7d9de] underline">
-                edit
+              {e.index_error && (
+                <span className="text-[#e8b44c] shrink-0" title={e.index_error}>
+                  saved, not searchable yet
+                </span>
+              )}
+              {/* A section this form has no questions for (a checkpoint answer) can't be edited here. */}
+              {SECTIONS.some((s) => s.id === e.section) ? (
+                <button
+                  onClick={() => editSaved(e)}
+                  disabled={deletingId === e.id}
+                  className="text-[#5c5f66] hover:text-[#d7d9de] underline disabled:opacity-40"
+                >
+                  edit
+                </button>
+              ) : (
+                <span className="text-[#5c5f66] shrink-0">{BUILD_PROFILE_GAP_TAG}</span>
+              )}
+              {/* Not while a save is in flight: it could be of this very entry. */}
+              <button
+                onClick={() => { setConfirmId(e.id); setDeleteError(null); }}
+                disabled={saving || !!deletingId}
+                className="text-[#5c5f66] hover:text-[#f87171] underline shrink-0 disabled:opacity-40"
+              >
+                {ENTRY_DELETE}
               </button>
             </div>
+            {confirmId === e.id && (
+              <div className="flex flex-wrap items-center gap-3 py-1 text-[12px]">
+                <span className="text-[#e8b44c]">
+                  {isAdmin && e.owner !== identity?.profile_id ? ENTRY_DELETE_CONFIRM_OTHERS : ENTRY_DELETE_CONFIRM}
+                </span>
+                <button
+                  onClick={() => removeEntry(e.id)}
+                  disabled={saving || !!deletingId}
+                  className="px-2.5 py-0.5 rounded border border-[#f87171]/40 text-[#f87171] hover:bg-[#f87171]/10 disabled:opacity-40"
+                >
+                  {deletingId === e.id ? "deleting…" : ENTRY_DELETE_YES}
+                </button>
+                <button
+                  onClick={() => setConfirmId(null)}
+                  disabled={!!deletingId}
+                  className="px-2.5 py-0.5 rounded border border-[#26282e] text-[#85888f] hover:text-[#d7d9de] disabled:opacity-40"
+                >
+                  {ENTRY_DELETE_NO}
+                </button>
+                {deleteError && <span className="text-[#f87171]">{deleteError}</span>}
+              </div>
+            )}
+            </React.Fragment>
           ))}
         </div>
       )}
 
+      {listNotice && <div className="text-[12px] text-[#e8b44c]">{listNotice}</div>}
+
       {/* Shown with or without a list: a user looking for their checkpoint
-          answers should learn why they aren't here. The admin does see them. */}
-      {!isAdmin && <div className="text-[11px] text-[#5c5f66]">{BUILD_PROFILE_GAP_NOTE}</div>}
+          answers should learn where they are and why there is no edit. */}
+      <div className="text-[11px] text-[#5c5f66]">{BUILD_PROFILE_GAP_NOTE}</div>
     </div>
   );
 }

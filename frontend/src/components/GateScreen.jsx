@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { renderArtifact } from "./StatePanel.jsx";
 import { AGENT_TITLES } from "./AgentGraph.jsx";
 import ChangeList from "./ChangeList.jsx";
@@ -7,11 +7,16 @@ import { useUnsavedEdit } from "../unsavedEdit.js";
 import {
   GAP_HEADING, GAP_HELP, GAP_REJECT_NOTE, GAP_DEMO_NOTE,
   FINAL_CHANGES_HEADING, FINAL_NO_CHANGES, FINAL_EDIT_HELP, FINAL_EDIT_HELP_DEMO, FACT_CHECK_PENDING,
-  FINAL_DISCARD_CONFIRM, FINAL_REJECT_NOTE, FINAL_EVIDENCE_SHARED, FINAL_RESET_CONFIRM, FINAL_PREVIEW_NOTE,
+  FINAL_DISCARD_CONFIRM, FINAL_REJECT_NOTE, FINAL_REJECT_NEEDED, FINAL_EVIDENCE_SHARED, FINAL_RESET_CONFIRM, FINAL_PREVIEW_NOTE,
   GATE_STATUS_SENT, GATE_STATUS_CLOSED, GATE_SENT, GATE_CLOSED, GATE_GONE, GATE_CLOSED_EDIT_KEPT,
   GATE_UNREACHABLE, GATE_EDIT_NOT_SAVED, gateReopened,
   GATE_APPROVE_WITH_NOTE, GATE_NOTE_NEEDED, GATE_REJECT_NOTE,
   FEEDBACK_LABEL_RUN, FEEDBACK_LABEL_KEPT, FEEDBACK_LABEL_DEMO, charCount,
+  FINAL_NOTHING_MATCHED, GAP_HELP_OTHERS, FINAL_CHANGES_HEADING_OTHERS, FINAL_NO_CHANGES_OTHERS,
+  FINAL_NOTHING_MATCHED_OTHERS, FINAL_EVIDENCE_OTHERS, STANDING_HEADING, STANDING_HELP, STANDING_CRITIC, STANDING_VERIFIER,
+  STANDING_CLAIMS, STANDING_DO_NOT_CLAIM, STANDING_MATCHED,
+  redoState, GATE_REDOS_LEFT, GATE_REDO_LAST, GATE_REDO_NONE, FINAL_REDO_LAST, FINAL_REDO_NONE,
+  FINAL_REJECT_ENDS_CONFIRM, FINAL_REJECT_ENDS_YES, FINAL_REJECT_ENDS_NO,
 } from "../copy.js";
 
 // The backend refuses a longer note with a 422 (GateAnswer.feedback,
@@ -34,13 +39,88 @@ function refusalText(err, editing) {
   return err.message || "could not submit your decision";
 }
 
+// The checkers' own words, as sent (gate_wait.standing_verdict). Each part is
+// absent when that checker has nothing outstanding; an empty object means none,
+// and then nothing is drawn. Every field is optional and may be missing from a
+// partly filled item, so each is read defensively.
+function StandingVerdict({ verdict }) {
+  const items = verdict?.critique?.items || [];
+  const claims = verdict?.verifier_report?.claims || [];
+  const hits = verdict?.verifier_report?.do_not_claim_hits || [];
+  if (items.length === 0 && claims.length === 0 && hits.length === 0) return null;
+  return (
+    <div className="mb-4 border border-[#e8b44c]/40 rounded p-3 bg-[#0b0c0e]">
+      <div className="text-[13px] text-[#e8b44c] mb-0.5">⚑ {STANDING_HEADING}</div>
+      <div className="text-[12px] text-[#85888f] mb-2">{STANDING_HELP}</div>
+      {items.length > 0 && (
+        <div className="mb-2">
+          <div className="text-[12px] text-[#85888f] mb-1">{STANDING_CRITIC}</div>
+          <ul className="space-y-1.5">
+            {items.map((it, i) => (
+              <li key={i} className="text-[12px] text-[#d7d9de]">
+                {it?.severity && (
+                  <span className="mr-1.5 px-1.5 py-0.5 rounded border border-[#26282e] text-[11px] text-[#e8b44c]">
+                    {String(it.severity)}
+                  </span>
+                )}
+                {it?.instruction || it?.rubric_item}
+                {it?.location && <span className="text-[#5c5f66]"> · {String(it.location)}</span>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {(claims.length > 0 || hits.length > 0) && (
+        <div className="text-[12px] text-[#85888f] mb-1">{STANDING_VERIFIER}</div>
+      )}
+      {claims.length > 0 && (
+        <div className="mb-2">
+          <div className="text-[11px] text-[#5c5f66] mb-1">{STANDING_CLAIMS}</div>
+          <ul className="space-y-1.5">
+            {claims.map((c, i) => (
+              <li key={i} className="text-[12px] text-[#d7d9de]">
+                {c?.label && (
+                  <span className="mr-1.5 px-1.5 py-0.5 rounded border border-[#26282e] text-[11px] text-[#e8b44c]">
+                    {String(c.label)}
+                  </span>
+                )}
+                {c?.claim}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {hits.length > 0 && (
+        <div>
+          <div className="text-[11px] text-[#5c5f66] mb-1">{STANDING_DO_NOT_CLAIM}</div>
+          <ul className="space-y-1.5">
+            {hits.map((h, i) => (
+              <li key={i} className="text-[12px] text-[#d7d9de]">
+                “{h?.text}”
+                {h?.matched_entry && (
+                  <span className="text-[#5c5f66]"> · {STANDING_MATCHED} {String(h.matched_entry)}</span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // A human gate — a dedicated full-width review screen, not a popup.
 // The run is genuinely paused on the backend until you answer.
 // evidenceText: source_id → record text, for the final review's change cards.
-// restoredEdit: your unsaved edit of this same review, kept across a Resume
-// (PipelineView.resumeRun), which reopens it in the editor; null otherwise.
+// foreign: an admin has another account's run open, so the sentences that speak
+// of "your" CV and entries are swapped for ones about that account.
+// restoredEdit: an unsaved edit of this same review that Pipeline kept (across a
+// Resume), which reopens it in the editor; null otherwise.
+// onEditChange(text or null): tells Pipeline what is unsaved here, so the text
+// outlives this screen. null: nothing is (saved, cancelled, reset to the draft).
 export default function GateScreen({
   gate, artifact, verifierArtifact, verifierStub, demo, evidenceText, onAnswer, restoredEdit = null,
+  matchCounts = null, foreign = false, onEditChange,
 }) {
   const [feedback, setFeedback] = useState("");
   const [gapAnswers, setGapAnswers] = useState({});
@@ -69,16 +149,25 @@ export default function GateScreen({
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [previewing, setPreviewing] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [confirmReject, setConfirmReject] = useState(false);
   const editChanged = editedText.trim() !== "" && editedText.trim() !== draft.trim();
 
   // A CV-length edit is the most expensive thing typed into this app. Reloading
   // or closing the tab would drop it silently, so ask first — the browser's own
   // leave-page prompt is the one dialog this UI allows.
-  // A sent edit is saved, so no prompt; a refused one is still only on screen.
-  // The in-app ways out (log out, "new run") ask through the same hold, and a
-  // run that ends mid-edit takes the text from it (unsavedEdit.js).
-  const unsavedEdit = isFinal && editing && editChanged && closed !== "sent";
+  // A sent edit is not saved yet: the server accepts the review (200) before it
+  // writes the CV, and in a narrow race the run still ends unsaved (backend
+  // #145.2). So a sent edit stays held, here and then in Pipeline's run.edits,
+  // until the stream says run_done (or a run_error that carries the saved CV).
+  // The in-app ways out (log out, "new run") ask through the same hold
+  // (unsavedEdit.js). Pipeline gets a copy too, so a run that ends, a Resume or
+  // an answer from elsewhere can't take the text with this screen. Unmounting
+  // reports nothing, on purpose.
+  const unsavedEdit = isFinal && editing && editChanged;
   useUnsavedEdit(unsavedEdit ? editedText : null);
+  useEffect(() => {
+    if (isFinal) onEditChange?.(unsavedEdit ? editedText : null);
+  }, [isFinal, unsavedEdit, editedText]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const discardEdit = () => {
     setConfirmDiscard(false);
@@ -102,6 +191,18 @@ export default function GateScreen({
     (q, i, all) => q?.requirement && all.findIndex((o) => o?.requirement === q.requirement) === i
   );
 
+  // What Reject will really do, exactly, when the server sent the redo budget;
+  // otherwise the general wording (older run logs have no budget).
+  const redosLeft = redoState(gate.revision, gate.maxRevisions);
+  const rejectNote =
+    redosLeft === null
+      ? isFinal ? FINAL_REJECT_NOTE : GATE_REJECT_NOTE
+      : redosLeft === 0
+      ? isFinal ? FINAL_REDO_NONE : GATE_REDO_NONE
+      : redosLeft === 1
+      ? isFinal ? FINAL_REDO_LAST : GATE_REDO_LAST
+      : `${GATE_REDOS_LEFT(redosLeft)} ${isFinal ? FINAL_REJECT_NOTE : GATE_REJECT_NOTE}`;
+
   const answer = async (decision) => {
     setSending(true);
     setError(null);
@@ -115,6 +216,9 @@ export default function GateScreen({
     try {
       await onAnswer(decision, feedback, answered, extra);
       setClosed("sent");
+      // Only a sent edit waits for run_done; a reject or approve sends no text,
+      // so nothing is left to protect (and the reopened review has its own ts).
+      if (decision !== "edit") onEditChange?.(null);
     } catch (err) {
       if (err.status === 409) setClosed("movedOn");
       else if (err.status === 404) setClosed("gone");
@@ -210,16 +314,27 @@ export default function GateScreen({
         </div>
       )}
 
+      {/* Above the buttons and the changes: this is what the reviewer is about to
+          approve past. Hidden while editing, like the changes. */}
+      {isFinal && !editing && <StandingVerdict verdict={gate.standingVerdict} />}
+
+      {/* Every CV line unmatched: nothing for the writer to edit with. */}
+      {isFinal && !editing && matchCounts && matchCounts.unmatched > 0 && !matchCounts.matched && !matchCounts.partial && (
+        <div className="mb-4 text-[12px] text-[#e8b44c]">⚑ {foreign ? FINAL_NOTHING_MATCHED_OTHERS : FINAL_NOTHING_MATCHED}</div>
+      )}
+
       {isFinal && !editing && (
         <div className="mb-4">
-          <div className="text-[12px] text-[#85888f] mb-1">{FINAL_CHANGES_HEADING}</div>
+          <div className="text-[12px] text-[#85888f] mb-1">
+            {foreign ? FINAL_CHANGES_HEADING_OTHERS : FINAL_CHANGES_HEADING}
+          </div>
           {(gate.changes || []).length === 0 ? (
-            <div className="text-[12px] text-[#5c5f66]">{FINAL_NO_CHANGES}</div>
+            <div className="text-[12px] text-[#5c5f66]">{foreign ? FINAL_NO_CHANGES_OTHERS : FINAL_NO_CHANGES}</div>
           ) : (
             <div className="space-y-2">
               <ChangeList changes={gate.changes} evidenceText={evidenceText} />
               {/* Each "why" cites records that aren't the user's own yet (copy.js). */}
-              <div className="text-[12px] text-[#e8b44c]">⚑ {FINAL_EVIDENCE_SHARED}</div>
+              <div className="text-[12px] text-[#e8b44c]">⚑ {foreign ? FINAL_EVIDENCE_OTHERS : FINAL_EVIDENCE_SHARED}</div>
             </div>
           )}
         </div>
@@ -243,7 +358,7 @@ export default function GateScreen({
       {questions.length > 0 && (
         <div className="mb-4">
           <div className="text-[13px] text-[#6ca0f5] mb-0.5">{GAP_HEADING}</div>
-          <div className="text-[12px] text-[#85888f] mb-3">{GAP_HELP}</div>
+          <div className="text-[12px] text-[#85888f] mb-3">{foreign ? GAP_HELP_OTHERS : GAP_HELP}</div>
           {demo && <div className="text-[12px] text-[#e8b44c] mb-3">⚑ {GAP_DEMO_NOTE}</div>}
           {questions.map((q, i) => {
             const length = (gapAnswers[q.requirement] || "").length;
@@ -340,6 +455,24 @@ export default function GateScreen({
             Cancel
           </button>
         </div>
+      ) : isFinal && redosLeft === 0 && confirmReject ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[12px] text-[#e8b44c] mr-1">{FINAL_REJECT_ENDS_CONFIRM}</span>
+          <button
+            disabled={sending || !feedback.trim()}
+            onClick={() => answer("reject")}
+            className="px-4 py-1.5 rounded border border-[#f87171]/40 text-[#f87171] text-[13px] hover:bg-[#f87171]/10 disabled:opacity-40"
+          >
+            {FINAL_REJECT_ENDS_YES}
+          </button>
+          <button
+            disabled={sending}
+            onClick={() => setConfirmReject(false)}
+            className="px-4 py-1.5 rounded border border-[#26282e] text-[#85888f] text-[13px] hover:text-[#d7d9de] disabled:opacity-40"
+          >
+            {FINAL_REJECT_ENDS_NO}
+          </button>
+        </div>
       ) : (
         <div className="flex gap-2">
           <button
@@ -358,9 +491,11 @@ export default function GateScreen({
           >
             {isFinal ? "Edit the CV" : GATE_APPROVE_WITH_NOTE}
           </button>
+          {/* The final review's redo is written against the reason, so it can't be empty. */}
           <button
-            disabled={sending}
-            onClick={() => answer("reject")}
+            disabled={sending || (isFinal && !feedback.trim())}
+            title={isFinal && !feedback.trim() ? FINAL_REJECT_NEEDED : undefined}
+            onClick={() => (isFinal && redosLeft === 0 ? setConfirmReject(true) : answer("reject"))}
             className="px-4 py-1.5 rounded border border-[#f87171]/40 text-[#f87171] text-[13px] hover:bg-[#f87171]/10 disabled:opacity-40"
           >
             Reject
@@ -370,7 +505,9 @@ export default function GateScreen({
 
       {/* Under the buttons, only while Reject is one of them. */}
       {!editing && !closed && (
-        <div className="text-[11px] text-[#5c5f66] mt-2">{isFinal ? FINAL_REJECT_NOTE : GATE_REJECT_NOTE}</div>
+        <div className={`text-[11px] mt-2 ${redosLeft === 0 || redosLeft === 1 ? "text-[#e8b44c]" : "text-[#5c5f66]"}`}>
+          {rejectNote}
+        </div>
       )}
 
       {error && <div className="text-[12px] text-[#f87171] mt-3">{error}</div>}

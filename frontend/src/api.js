@@ -14,8 +14,9 @@ export class ApiError extends Error {
   }
 }
 
-// The access token, held in module scope and set once by AuthContext on boot
-// and on login/logout. Every request below attaches it when present.
+// The bearer credential (a pasted access token, or a password session), held in
+// module scope and set by AuthContext on boot and on sign-in/out. Every request
+// below attaches it when present.
 let token = null;
 let onUnauthorized = null;
 
@@ -23,15 +24,25 @@ export function setToken(value) {
   token = value || null;
 }
 
-// Called on any 401 so a token revoked mid-session logs out once, centrally,
+// Called on a 401 so a credential revoked mid-session signs out once, centrally,
 // instead of every call site having to notice. See AuthContext.
 export function setUnauthorizedHandler(fn) {
   onUnauthorized = fn;
 }
 
-// These two legitimately 401 while logging in or probing on boot — firing the
-// global handler there would tear down a session that was never established.
-const NO_GLOBAL_401 = new Set(["/auth/login", "/auth/me"]);
+// A 401 ends the session only if it answers the credential the page holds now.
+// A reply that arrives after a sign-out, or for whoever was signed in before,
+// says nothing about the current session; neither does a request sent with no
+// credential. `sent` is the credential the failed request carried.
+function refused(sent) {
+  if (onUnauthorized && sent && sent === token) onUnauthorized();
+}
+
+// These legitimately 401 while signing in or probing on boot — firing the global
+// handler there would tear down a session that was never established. The two
+// password logins answer 401 for a wrong password; that must not sign out
+// whoever is already signed in (B5 spec §13.18).
+const NO_GLOBAL_401 = new Set(["/auth/login", "/auth/me", "/user/login", "/admin/login"]);
 
 // FastAPI answers an error with {"detail": "..."} — or, for a validation
 // failure, {"detail": [{"msg": ..., "loc": [...]}, ...]}. Without this the raw
@@ -67,23 +78,37 @@ function isJson(text) {
 }
 
 // The error for a non-2xx answer. A 502 that isn't FastAPI's JSON comes from the
-// proxy in front of it (nginx in Docker, Caddy in production): the backend is
+// proxy in front of it (nginx): the backend is
 // down or restarting, so the request never reached it. That is the same failure
 // as a refused connection, so it becomes status 0 and every caller's "can't
 // reach the server" wording applies, instead of nginx's HTML page on screen.
 function failure(status, text) {
   if (status === 502 && !isJson(text)) return new ApiError(0, UNREACHABLE);
-  return new ApiError(status, readDetail(text));
+  const err = new ApiError(status, readDetail(text));
+  // A 429 carries {"detail", "retry_after": seconds} (the header is not readable
+  // here); keep the number so a screen can say how long to wait.
+  if (status === 429) {
+    try {
+      const wait = JSON.parse(text)?.retry_after;
+      if (Number.isFinite(wait)) err.retryAfter = wait;
+    } catch {
+      // not JSON: no number
+    }
+  }
+  return err;
 }
 
-async function request(method, path, body) {
+// `as` sends another credential than the page's current one. A 401 on such a
+// request never signs anyone out (refused() checks it against the current one).
+async function request(method, path, body, as) {
+  const sent = as ?? token;
   let res;
   try {
     res = await fetch(`/api${path}`, {
       method,
       headers: {
         ...(body === undefined ? {} : { "content-type": "application/json" }),
-        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...(sent ? { authorization: `Bearer ${sent}` } : {}),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
@@ -95,9 +120,7 @@ async function request(method, path, body) {
   }
   if (!res.ok) {
     const err = failure(res.status, await res.text());
-    if (res.status === 401 && onUnauthorized && !NO_GLOBAL_401.has(path.split("?")[0])) {
-      onUnauthorized();
-    }
+    if (res.status === 401 && !NO_GLOBAL_401.has(path.split("?")[0])) refused(sent);
     throw err;
   }
   if (res.status === 204) return null; // DELETE answers with no body
@@ -109,9 +132,10 @@ async function request(method, path, body) {
 // header: the browser has to add the multipart boundary itself.
 export function upload(path, file, onProgress) {
   return new Promise((resolve, reject) => {
+    const sent = token;
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `/api${path}`);
-    if (token) xhr.setRequestHeader("authorization", `Bearer ${token}`);
+    if (sent) xhr.setRequestHeader("authorization", `Bearer ${sent}`);
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total);
     };
@@ -125,7 +149,7 @@ export function upload(path, file, onProgress) {
         }
         return;
       }
-      if (xhr.status === 401 && onUnauthorized) onUnauthorized();
+      if (xhr.status === 401) refused(sent);
       reject(failure(xhr.status, xhr.responseText));
     };
     const form = new FormData();
@@ -137,15 +161,16 @@ export function upload(path, file, onProgress) {
 // Save a file the API serves. A plain <a href> cannot carry the bearer token,
 // so fetch the bytes with it and hand them to the browser as a download.
 export async function download(path, filename) {
+  const sent = token;
   let res;
   try {
-    res = await fetch(`/api${path}`, { headers: token ? { authorization: `Bearer ${token}` } : {} });
+    res = await fetch(`/api${path}`, { headers: sent ? { authorization: `Bearer ${sent}` } : {} });
   } catch {
     throw new ApiError(0, UNREACHABLE);
   }
   if (!res.ok) {
     const err = failure(res.status, await res.text());
-    if (res.status === 401 && onUnauthorized) onUnauthorized();
+    if (res.status === 401) refused(sent);
     throw err;
   }
   const url = URL.createObjectURL(await res.blob());
@@ -156,21 +181,53 @@ export async function download(path, filename) {
   URL.revokeObjectURL(url);
 }
 
-export const get = (path) => request("GET", path);
-export const post = (path, body) => request("POST", path, body ?? {});
-export const put = (path, body) => request("PUT", path, body ?? {});
-export const del = (path) => request("DELETE", path);
+// "?a=1&b=2" from the values that are set. An empty value is never sent: the
+// server reads it as a filter that matches nothing, or refuses it. Every value
+// is encoded (a log cursor holds "+" and "|").
+export function queryString(params) {
+  const parts = Object.entries(params)
+    .filter(([, value]) => value !== null && value !== undefined && value !== "")
+    .map(([key, value]) => `${key}=${encodeURIComponent(value)}`);
+  return parts.length ? `?${parts.join("&")}` : "";
+}
 
-// Live run events (server-sent). Returns a close() function.
-// EventSource cannot set headers, so the token rides as a query param — the
-// backend accepts ?token= on this route only.
+export const get = (path, as) => request("GET", path, undefined, as);
+export const post = (path, body, as) => request("POST", path, body ?? {}, as);
+export const put = (path, body) => request("PUT", path, body ?? {});
+export const del = (path, as) => request("DELETE", path, undefined, as);
+
+// Live run events (server-sent). Returns a close() function straight away.
+// EventSource cannot set headers, and a credential in the URL is written to
+// access logs (DEC-226 stops nginx logging it; uvicorn still would), so the page
+// first asks for a ticket: POST /runs/{id}/stream-ticket, bearer-authenticated,
+// answers {ticket, expires_in: 60}. The ticket is single-use, bound to this run
+// and this credential, and is what rides in the URL (`?ticket=`). Every open
+// mints a fresh one — EventSource is closed on its first error below, never left
+// to auto-reconnect, because that retry would resend a ticket already spent.
+// If the ticket can't be had, the stream is simply "ended" (onEnd), as when the
+// connection drops: there is deliberately no fallback to `?token=`, which would
+// put the credential back in the URL. A 401 here also ends the session, through
+// request(). Backend half DEC-242, this half DEC-250. onEnd gets the ticket
+// request's ApiError when that is why the stream never opened (a 429 carries
+// `retryAfter`, so the page can say to wait); a dropped stream passes nothing.
 export function openEvents(runId, onEvent, onEnd) {
-  const query = token ? `?token=${encodeURIComponent(token)}` : "";
-  const source = new EventSource(`/api/runs/${runId}/events${query}`);
-  source.onmessage = (msg) => onEvent(JSON.parse(msg.data));
-  source.onerror = () => {
-    source.close();
-    if (onEnd) onEnd();
+  let closed = false;
+  let source = null;
+  post(`/runs/${encodeURIComponent(runId)}/stream-ticket`)
+    .then(({ ticket }) => {
+      if (closed) return;
+      source = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events?ticket=${encodeURIComponent(ticket)}`);
+      source.onmessage = (msg) => onEvent(JSON.parse(msg.data));
+      source.onerror = () => {
+        source.close();
+        if (!closed && onEnd) onEnd();
+      };
+    })
+    .catch((err) => {
+      if (!closed && onEnd) onEnd(err);
+    });
+  return () => {
+    closed = true;
+    if (source) source.close();
   };
-  return () => source.close();
 }

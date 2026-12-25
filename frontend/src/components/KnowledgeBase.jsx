@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { get } from "../api.js";
 import { useFetch } from "../useFetch.js";
 import SearchPanel from "./SearchPanel.jsx";
@@ -14,31 +14,40 @@ const STORE_LABELS = {
   agent_memory: "Agent memory",
 };
 
-export default function KnowledgeBase({ active }) {
-  const { data: overview, error, reload } = useFetch("/kb", { active });
+export default function KnowledgeBase({ active, deletedAccounts }) {
+  const { data: overview, error, reload } = useFetch("/kb", { active, once: false });
   const [store, setStore] = useState("profile");
   const [file, setFile] = useState(null);
   const [records, setRecords] = useState(null);
   const [fileError, setFileError] = useState(null);
 
+  // Only the newest read may land: an older, slower one would show its records
+  // under another file's name, or under "pick a file".
+  const reqId = useRef(0);
   const openFile = async (name) => {
+    const id = ++reqId.current;
     setFile(name);
     setRecords(null);
     setFileError(null);
     try {
       const res = await get(`/kb/${store}/${name}?limit=25`);
-      let recs = res.records || [];
-      // claim boundaries file wraps its list — flatten it for display
-      if (recs.length === 1 && recs[0]?.forbidden_claims) recs = recs[0].forbidden_claims;
+      if (id !== reqId.current) return;
+      const recs = res.records || [];
       setRecords({ total: res.total ?? recs.length, list: recs });
     } catch (err) {
-      setFileError(err);
+      if (id === reqId.current) setFileError(err);
     }
   };
 
+  // Entries can be added or deleted elsewhere in the app: re-read the open file
+  // when this view is opened again.
+  useEffect(() => {
+    if (active && file) openFile(file);
+  }, [active]); // eslint-disable-line react-hooks/exhaustive-deps
+
   if (error)
     return (
-      <div className="p-6 max-w-5xl">
+      <div className="p-4 md:p-6 max-w-5xl">
         <Failed error={error} onRetry={reload} what="load the knowledge base" />
       </div>
     );
@@ -48,7 +57,7 @@ export default function KnowledgeBase({ active }) {
   const totalVectors = Object.values(overview.vectors || {}).reduce((a, b) => a + b, 0);
 
   return (
-    <div className="p-6 max-w-5xl space-y-4">
+    <div className="p-4 md:p-6 max-w-5xl space-y-4">
       <div className="flex items-baseline justify-between">
         <h1 className="text-[15px] text-[#d7d9de]">Knowledge Base</h1>
         <span className="text-[11px] text-[#5c5f66]">
@@ -56,16 +65,16 @@ export default function KnowledgeBase({ active }) {
         </span>
       </div>
 
-      <SearchPanel />
+      <SearchPanel deletedAccounts={deletedAccounts} />
 
-      <div className="flex gap-4 items-start">
+      <div className="flex flex-col md:flex-row gap-4 items-start">
         {/* store + file navigation */}
-        <div className="w-56 shrink-0 space-y-3">
+        <div className="w-full md:w-56 shrink-0 space-y-3">
           <div className="border border-[#26282e] bg-[#131518] rounded p-2">
             {Object.keys(STORE_LABELS).map((s) => (
               <button
                 key={s}
-                onClick={() => { setStore(s); setFile(null); setRecords(null); setFileError(null); }}
+                onClick={() => { reqId.current++; setStore(s); setFile(null); setRecords(null); setFileError(null); }}
                 className={`w-full text-left px-2 py-1.5 rounded text-[12px] ${
                   store === s ? "bg-[#17191d] text-[#d7d9de]" : "text-[#85888f] hover:text-[#d7d9de]"
                 }`}

@@ -7,7 +7,7 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 // accepted. A misread here would otherwise surface only at the final review, as
 // edits to the wrong lines. Read-only on purpose — a wrong read is fixed in the
 // PDF, not here.
-export default function CvPreview({ filename, preview, busy, onUse, onCancel }) {
+export default function CvPreview({ filename, preview, busy, onUse, onCancel, note = null }) {
   const sections = preview?.sections || [];
   const warnings = preview?.warnings || [];
 
@@ -17,6 +17,7 @@ export default function CvPreview({ filename, preview, busy, onUse, onCancel }) 
         {CV_PREVIEW_HEADING} <span className="text-[#5c5f66]">· {filename}</span>
       </div>
       <div className="text-[12px] text-[#85888f] mb-3">{CV_PREVIEW_HELP}</div>
+      {note && <div className="text-[12px] text-[#e8b44c] mb-2">⚑ {note}</div>}
 
       {warnings.map((w, i) => (
         <div key={i} className="text-[12px] text-[#e8b44c] py-0.5">⚑ {w}</div>

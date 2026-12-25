@@ -1,6 +1,7 @@
 import React from "react";
 
-// status: idle | running | waiting | complete | flagged | stopped | failed
+// status: idle | running | waiting | complete | flagged | ran | stopped | failed
+// ran: the step finished, and its verdict was erased with the CV (DEC-401).
 // stopped / failed: where an ended run left off (PipelineView's settle()). No
 // pulse, since nothing is happening; colours match the run's end line.
 const STYLE = {
@@ -9,6 +10,7 @@ const STYLE = {
   waiting:  { dot: "bg-[#6ca0f5] animate-pulse", text: "text-[#6ca0f5]", label: "waiting for input" },
   complete: { dot: "bg-[#4ade80]",              text: "text-[#4ade80]", label: "complete" },
   flagged:  { dot: "bg-[#f87171]",              text: "text-[#f87171]", label: "flagged" },
+  ran:      { dot: "bg-[#85888f]",              text: "text-[#85888f]", label: "ran" },
   stopped:  { dot: "bg-[#e8b44c]",              text: "text-[#e8b44c]", label: "stopped" },
   failed:   { dot: "bg-[#f87171]",              text: "text-[#f87171]", label: "failed" },
 };

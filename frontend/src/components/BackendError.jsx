@@ -6,7 +6,7 @@ import React from "react";
 export default function BackendError({ error, onRetry }) {
   return (
     <div className="h-screen flex items-center justify-center bg-[#0b0c0e]">
-      <div className="w-[420px]">
+      <div className="w-[420px] max-w-full px-4">
         <div className="mb-6">
           <div className="text-[#d7d9de] font-semibold tracking-wide">AGENTIC</div>
           <div className="text-[11px] text-[#5c5f66] mt-0.5">cv · cover letter pipeline</div>

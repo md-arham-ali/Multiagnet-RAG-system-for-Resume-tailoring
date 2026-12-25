@@ -21,7 +21,7 @@ export default class ErrorBoundary extends React.Component {
   render() {
     if (!this.state.error) return this.props.children;
     return (
-      <div className="p-6 max-w-5xl">
+      <div className="p-4 md:p-6 max-w-5xl">
         <div className="border border-[#f87171]/40 bg-[#131518] rounded p-4">
           <div className="text-[12px] text-[#f87171] mb-1">
             this panel hit an error{this.props.name ? ` · ${this.props.name}` : ""}

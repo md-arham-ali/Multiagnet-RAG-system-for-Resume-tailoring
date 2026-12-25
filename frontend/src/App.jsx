@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { AuthProvider, useAuth } from "./AuthContext.jsx";
+import React, { useEffect, useState } from "react";
+import { AuthProvider, useAuth, accountKey } from "./AuthContext.jsx";
 import { CvProvider } from "./CvContext.jsx";
 import Sidebar from "./components/Sidebar.jsx";
 import Header from "./components/Header.jsx";
@@ -13,6 +13,8 @@ import RunsView from "./components/RunsView.jsx";
 import SettingsView from "./components/SettingsView.jsx";
 import Account from "./components/Account.jsx";
 import AdminPanel from "./components/AdminPanel.jsx";
+import SalvagedEdit from "./components/SalvagedEdit.jsx";
+import { useAdminSummary, waitingCount } from "./useAdminSummary.js";
 
 export default function App() {
   return (
@@ -30,10 +32,23 @@ function Shell() {
   const [view, setView] = useState("pipeline");
   // Runs' Resume → Pipeline, which holds the stream. A new object per click.
   const [resumeRequest, setResumeRequest] = useState(null);
-  const resume = (id, mode) => {
-    setResumeRequest({ id, mode });
+  // Counts accounts the admin deleted: views holding another account's run drop it.
+  const [deletedAccounts, setDeletedAccounts] = useState(0);
+  const [deletedId, setDeletedId] = useState(null); // the latest one
+  const resume = (id, mode, mine) => {
+    setResumeRequest({ id, mode, mine });
     setView("pipeline");
   };
+  // Signed out: the next account starts on Pipeline with nothing to resume. Both
+  // live here, above the panels, so signing out doesn't unmount them.
+  useEffect(() => {
+    if (identity) return;
+    setView("pipeline");
+    setResumeRequest(null);
+  }, [identity]);
+
+  // Held here so the sidebar badge and the console's tiles are one set of counts.
+  const counts = useAdminSummary(identity?.role === "admin");
 
   if (!ready) return <div className="h-screen bg-[#0b0c0e]" />;
   if (bootError) return <BackendError error={bootError} onRetry={retry} />;
@@ -51,19 +66,36 @@ function Shell() {
 
   // Keyed by who is signed in, so a different user never sees the last one's CV.
   return (
-    <CvProvider key={identity.token_id || identity.identifier}>
-      <div className="flex h-screen overflow-hidden">
-        <Sidebar view={current} onNavigate={setView} isAdmin={isAdmin} />
-        <div className="flex-1 flex flex-col min-w-0">
+    <CvProvider key={accountKey(identity)}>
+      <div className="flex flex-col md:flex-row h-screen overflow-hidden">
+        <Sidebar view={current} onNavigate={setView} isAdmin={isAdmin} waiting={waitingCount(counts.summary)} />
+        {/* min-h-0: stacked on a phone, this column must be able to shrink or
+            main never scrolls. */}
+        <div className="flex-1 flex flex-col min-w-0 min-h-0">
           <Header onNavigate={setView} />
           <main className="flex-1 overflow-y-auto">
-            {panel("pipeline", <PipelineView resumeRequest={resumeRequest} />)}
-            {panel("kb", <KnowledgeBase active={current === "kb"} />)}
-            {panel("build", <BuildProfile active={current === "build"} />)}
-            {panel("runs", <RunsView active={current === "runs"} onResume={resume} />)}
-            {panel("account", <Account active={current === "account"} />)}
+            {/* Inside main so a long kept edit scrolls with the page. */}
+            <SalvagedEdit />
+            {panel("pipeline", <PipelineView resumeRequest={resumeRequest} active={current === "pipeline"} deletedAccounts={deletedAccounts} />)}
+            {panel("kb", <KnowledgeBase active={current === "kb"} deletedAccounts={deletedAccounts} />)}
+            {panel("build", <BuildProfile active={current === "build"} deletedAccounts={deletedAccounts} deletedId={deletedId} />)}
+            {panel("runs", <RunsView active={current === "runs"} onResume={resume} deletedAccounts={deletedAccounts} />)}
+            {panel("account", <Account active={current === "account"} onNavigate={setView} />)}
             {panel("settings", <SettingsView active={current === "settings"} />)}
-            {isAdmin && panel("admin", <AdminPanel active={current === "admin"} />)}
+            {isAdmin &&
+              panel(
+                "admin",
+                <AdminPanel
+                  active={current === "admin"}
+                  summary={counts.summary}
+                  summaryError={counts.error}
+                  onChanged={counts.reload}
+                  onAccountDeleted={(id) => {
+                    setDeletedId(id);
+                    setDeletedAccounts((n) => n + 1);
+                  }}
+                />
+              )}
           </main>
         </div>
       </div>
