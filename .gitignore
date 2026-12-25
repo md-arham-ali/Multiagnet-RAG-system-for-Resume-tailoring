@@ -29,7 +29,8 @@ test_work/
 # ---- Local data / runtime artifacts ----
 # (context/ is ignored in the block at the end of this file)
 
-# Access tokens + requests (tokens.json holds PLAINTEXT credentials)
+# Accounts, access tokens, requests: accounts.db (and its -wal/-shm) plus the
+# pre-B1 JSON files, which hold PLAINTEXT credentials
 knowledge_base/auth/
 # CV PDFs to ingest / match (real CVs carry contact details)
 knowledge_base/input/
@@ -61,6 +62,8 @@ logs/
 
 # Runtime user data (gap answers, Build Profile entries): never committed, and no test may depend on it
 knowledge_base/profile/manual_entries.json
+# Per-account agent memory: people's own CV lines and notes (learning/store.py)
+knowledge_base/learning/accounts/
 
 # ---- Internal working notes and local tool config: never pushed (decided 2026-10-26) ----
 # The bug log, decisions, test status, design notes and instructions are the project's private memory.
@@ -76,6 +79,9 @@ frontend/design.md
 frontend/DELIVERABLES.md
 backend/context.md
 backend/bugs.md
+backend/threat_model.md
+backend/owner_decisions.md
+backend/user_admin_batches.md
 # Claude Code app: project skills, settings, launch configs (machine-specific)
 .claude/
 
