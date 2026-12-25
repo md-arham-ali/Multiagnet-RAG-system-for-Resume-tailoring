@@ -30,6 +30,19 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
+
+def _env_flag(name: str, default: bool) -> bool:
+    """An on/off setting. Unset or blank = the default (Compose passes `NAME=` as "");
+    any other value is on only if it is 1 / true / yes / on."""
+    value = os.getenv(name, "").strip().lower()
+    return value in {"1", "true", "yes", "on"} if value else default
+
+
+def _env_int(name: str, default: int) -> int:
+    """A whole-number setting. Unset or blank = the default, as in _env_flag."""
+    return int(os.getenv(name, "").strip() or default)
+
+
 # -----------------------------------------------------------------------------
 # Filesystem paths
 # -----------------------------------------------------------------------------
@@ -42,7 +55,7 @@ KB_DO_NOT_CLAIM_DIR = KB_DIR / "do_not_claim"  # hard constraint list (plain JSO
 KB_LEARNING_DIR = KB_DIR / "learning"          # per-agent exemplars + scores
 # Env-overridable (same default) so a throwaway server — scripts/dev.py smoke — can keep its
 # test accounts out of the real folder (bug #86 item 3).
-KB_AUTH_DIR = Path(os.getenv("KB_AUTH_DIR") or (KB_DIR / "auth"))  # access requests + issued tokens (git-ignored)
+KB_AUTH_DIR = Path(os.getenv("KB_AUTH_DIR") or (KB_DIR / "auth"))  # accounts.db: profiles, tokens, access requests (git-ignored); the old *.json files are only imported from here
 VECTORDB_DIR = KB_DIR / "chroma"               # Chroma persistent vector index (git-ignored)
 CV_INPUT_DIR = KB_DIR / "input"                # CV PDFs read by utils/cv_handling; kept out of profile/ (git-ignored)
 CV_SANDBOX_DIR = BASE_DIR / "test_work" / "test_vb"   # sandbox Chroma for the CLI test scripts only: pdf_documents (+ profile_bullets when a script passes it)
@@ -65,13 +78,15 @@ CV_UPLOADS_DIR = Path(os.getenv("CV_UPLOADS_DIR") or (BASE_DIR / "uploads"))
 
 STATE_DIR = BASE_DIR / "state"
 RUNS_DIR = Path(os.getenv("RUNS_DIR") or (BASE_DIR / "logs" / "frontend_runs"))  # one JSON event log per pipeline run
-CHECKPOINT_DB = BASE_DIR / "logs" / "checkpoints.sqlite"  # durable graph state for interrupt()/resume
-PLAN_CACHE_DIR = BASE_DIR / "logs" / "plan_cache"  # Document planner answers (LLM call 1), one JSON per call fingerprint
+# The log plane (backend/logplane.py): audit / run / llm records, one JSONL file per kind.
+LOGPLANE_DIR = Path(os.getenv("LOGPLANE_DIR") or (BASE_DIR / "logs" / "logplane"))
+CHECKPOINT_DB = Path(os.getenv("CHECKPOINT_DB") or (BASE_DIR / "logs" / "checkpoints.sqlite"))  # durable graph state for interrupt()/resume
+PLAN_CACHE_DIR = Path(os.getenv("PLAN_CACHE_DIR") or (BASE_DIR / "logs" / "plan_cache"))  # Document planner answers (LLM call 1), one JSON per call fingerprint
 # PLAN_CACHE=0: never read or write that folder, so the planner is called every time.
-PLAN_CACHE = os.getenv("PLAN_CACHE", "1").strip().lower() in {"1", "true", "yes", "on"}
+PLAN_CACHE = _env_flag("PLAN_CACHE", True)
 LEARNING_DIR = BASE_DIR / "learning"
 EVALUATION_DIR = BASE_DIR / "evaluation"
-OUTPUTS_DIR = BASE_DIR / "outputs"             # generated documents / run artifacts
+OUTPUTS_DIR = Path(os.getenv("OUTPUTS_DIR") or (BASE_DIR / "outputs"))  # generated documents / run artifacts
 
 # -----------------------------------------------------------------------------
 # Test / cost mode (Instructions Part 1: "Wiring it as one flag")
@@ -172,12 +187,19 @@ def require_profile_id() -> str:
 #                          env var (default http://host.docker.internal:8000 in the
 #                          Dockerfile), so a non-default port needs BACKEND_URL set,
 #                          not a rebuild. It does not read BACKEND_PORT itself.
-BACKEND_PORT = int(os.getenv("BACKEND_PORT", "8000"))
-# Bootstrap admin credential. Empty means no one can administer the bridge: no
-# access request can ever be approved, so no user token can ever be issued.
+BACKEND_PORT = _env_int("BACKEND_PORT", 8000)
+# Break-glass admin credential. Admins normally sign in with their own accounts
+# (`python -m backend.admin_cli init`); empty just turns this second way in off.
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
 # Pipeline runs granted per issued user token. Admin is never decremented.
-DEFAULT_RUN_ALLOWANCE = int(os.getenv("DEFAULT_RUN_ALLOWANCE", "2"))
+DEFAULT_RUN_ALLOWANCE = _env_int("DEFAULT_RUN_ALLOWANCE", 2)
+# Do the login throttles see real client addresses (backend/auth/throttle.py)? Turn on only
+# together with uvicorn's trusted-proxy setting (FORWARDED_ALLOW_IPS): without it every
+# client has nginx's address, and one person's failed logins would lock everybody out.
+THROTTLE_TRUST_IP = _env_flag("THROTTLE_TRUST_IP", False)
+# May a run's event stream still be opened with `?token=<credential>` (backend/deps.py)?
+# Off = only the Authorization header or a single-use stream ticket.
+STREAM_ALLOW_TOKEN_QUERY = _env_flag("STREAM_ALLOW_TOKEN_QUERY", True)
 
 # Canonical model identifiers (provider-agnostic names).
 # Set GROQ_MODEL in .env to a model your Groq key can list (GET /openai/v1/models).
@@ -187,7 +209,6 @@ GROQ_LLAMA = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
 GEMINI_FLASH = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
 CEREBRAS_LLAMA = os.getenv("CEREBRAS_MODEL", "gpt-oss-120b").strip()
 OPENROUTER_FREE = os.getenv("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free").strip()
-OPENROUTER_GEMINI_FREE = os.getenv("OPENROUTER_GEMINI_MODEL", "google/gemini-2.0-flash-exp:free").strip()
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 
 # Single-flag provider override (same one-flag pattern as USE_FAKE_LLM / TEST_MODE):
@@ -229,11 +250,12 @@ if USE_OPENAI:
 #   Each canonical model has a lane: element 0 is the primary, the rest are tried
 #   in order once the primary's retries are used up. Entries are "provider/model";
 #   a provider with no key is skipped.
+#   Groq and Gemini back each other up and nothing else does (context/owner_decisions.md
+#   C7, 2026-12-24), so with only one of the two keys those agents have no fallback.
 # -----------------------------------------------------------------------------
 GROQ_LANE = [
     f"groq/{GROQ_LLAMA}",
-    f"cerebras/{CEREBRAS_LLAMA}",
-    f"openrouter/{OPENROUTER_FREE}",
+    f"gemini/{GEMINI_FLASH}",
 ]
 CEREBRAS_LANE = [
     f"cerebras/{CEREBRAS_LLAMA}",
@@ -247,7 +269,6 @@ OPENROUTER_LANE = [
 ]
 GEMINI_LANE = [
     f"gemini/{GEMINI_FLASH}",
-    f"openrouter/{OPENROUTER_GEMINI_FREE}",
     f"groq/{GROQ_LLAMA}",  # quality degrades here, but the run completes
 ]
 OPENAI_LANE = [
@@ -285,10 +306,10 @@ PIPELINE_AGENTS = [
 # LLM door settings (agents/base.py structured_call). Set fallback_offline
 # False for Stage 0 production: a fallback answer is fake data.
 RETRY = {
-    "rate_limit_wait_seconds": 5.0,   # fixed wait after a 429, before trying again
+    "rate_limit_wait_seconds": 5.0,   # wait after a 429 / 5xx that names no wait; one that does is obeyed (max 60 s, agents/base.py)
     "rate_limit_attempts": 4,         # total tries on the provider when it keeps sending 429
     "none_attempts": 2,               # total tries when the model returns None
-    "fallback_offline": False,         # 429 tries used up -> answer with the offline fake LLM
+    "fallback_offline": False,        # every provider used up -> answer with the offline fake LLM
 }
 
 # LangGraph's step budget for ONE invoke/stream call. pregel/_loop.py recomputes
@@ -339,7 +360,9 @@ LANGFUSE_PUBLIC_KEY = os.getenv("LANGFUSE_PUBLIC_KEY", "")
 LANGFUSE_SECRET_KEY = os.getenv("LANGFUSE_SECRET_KEY", "")
 # The SDK's own name is LANGFUSE_BASE_URL; LANGFUSE_HOST is the older one. Keys are per region.
 LANGFUSE_HOST = (os.getenv("LANGFUSE_BASE_URL") or os.getenv("LANGFUSE_HOST") or "https://cloud.langfuse.com").strip().strip('"')
-LANGFUSE_ENABLED = bool(LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY)
+# LANGFUSE_ENABLED=0 stops tracing even with both keys set (backend/owner_decisions.md C12). It can
+# never turn tracing on without them.
+LANGFUSE_ENABLED = _env_flag("LANGFUSE_ENABLED", True) and bool(LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY)
 
 # -----------------------------------------------------------------------------
 # Durable checkpointer. What actually backs the gates today is CHECKPOINT_DB
@@ -359,8 +382,9 @@ RERANKER_MODEL = os.getenv("RERANKER_MODEL", "BAAI/bge-reranker-base")
 # -----------------------------------------------------------------------------
 # Gemini daily-budget guard (Instructions Part 4, items 22-23)
 # -----------------------------------------------------------------------------
-GEMINI_DAILY_LIMIT = int(os.getenv("GEMINI_DAILY_LIMIT", "1500"))
-GEMINI_ALERT_THRESHOLD = int(os.getenv("GEMINI_ALERT_THRESHOLD", "1200"))
+# Read by agents/gemini_budget.py: past the limit the next provider answers; 0 = no Gemini calls.
+GEMINI_DAILY_LIMIT = _env_int("GEMINI_DAILY_LIMIT", 1500)
+GEMINI_ALERT_THRESHOLD = _env_int("GEMINI_ALERT_THRESHOLD", 1200)
 
 
 # -----------------------------------------------------------------------------
@@ -388,7 +412,12 @@ def validate(strict: bool = False) -> list[str]:
     if TEST_MODE not in {"dev", "eval"}:
         problems.append(f"TEST_MODE must be 'dev' or 'eval', got '{TEST_MODE}'.")
 
-    for key in required_keys_for_mode():
+    # Without a lane, fallback_chain_for() raises on the agent's first live call (#114).
+    unrouted = {a: m for a, m in MODEL_CONFIG.items() if m not in FALLBACK_CHAINS}
+    for agent, model in unrouted.items():
+        problems.append(f"Agent '{agent}' uses model '{model}', which has no FALLBACK_CHAINS entry.")
+
+    for key in required_keys_for_mode() if not unrouted else []:
         if not os.getenv(key):
             problems.append(f"Missing required env var: {key} (needed in '{TEST_MODE}' mode).")
 
@@ -407,7 +436,7 @@ def summary() -> str:
         f"TEST_MODE          : {TEST_MODE} (DEV_MODE={DEV_MODE})",
         f"Active provider    : {provider}",
         "Model assignment   :",
-        *[f"    {a:<15}-> {primary_litellm_model(a)}" for a in MODEL_CONFIG],
+        *[f"    {a:<15}-> {FALLBACK_CHAINS.get(m, [f'{m} (no lane)'])[0]}" for a, m in MODEL_CONFIG.items()],
         "Provider keys      :",
         f"    GROQ           : {mask(GROQ_API_KEY)}",
         f"    GOOGLE         : {mask(GOOGLE_API_KEY)}",
